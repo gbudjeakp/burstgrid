@@ -152,7 +152,7 @@ export function loadConfig(configPath?: string): BurstGridConfig {
 
   const result = ConfigSchema.safeParse(raw);
   if (!result.success) {
-    console.error(`[config] ${filePath} has invalid fields:\n${result.error.errors.map(e => `  ${e.path.join('.')}: ${e.message}`).join('\n')}`);
+    console.error(`[config] ${filePath} has invalid fields:\n${result.error.issues.map(e => `  ${e.path.join('.')}: ${e.message}`).join('\n')}`);
     process.exit(1);
   }
 

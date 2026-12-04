@@ -1,30 +1,69 @@
 import crypto from 'node:crypto';
+import { z } from 'zod';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import type { WorkerPool } from './worker-pool.js';
 import type { JobQueue } from './queue.js';
 import { selectTier } from './router.js';
-import type { WorkerRegistration, WorkerHeartbeat, JobUpdate, Job } from '../types/index.js';
+import { JobStatus } from '../types/index.js';
+import type { Job } from '../types/index.js';
 import type { JobMetaCache } from './job-meta-cache.js';
 import type { IJobHistoryBackend } from '../backends/types.js';
 import { recordJobOutcome, addJobSpanEvent, endJobSpan } from '../telemetry/index.js';
 import { unmarkProvisioned } from '../github/probe.js';
+import { insecureDevMode } from '../config/security.js';
+
+const MAX_RESOURCE = 16_777_216;
+const workerIdSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
+const count = (max: number) => z.number().int().min(0).max(max);
+// Free-resource counters are clamped, not rejected: a transient negative must not get a live worker reaped.
+const clamped = (max: number) => z.number().int().max(max).transform(n => Math.max(0, n));
+
+const RegistrationSchema = z.object({
+  workerId: workerIdSchema,
+  instanceId: z.string().max(128),
+  ec2InstanceId: z.string().max(64).optional(),
+  fleet: z.string().max(128).optional(),
+  region: z.string().max(64),
+  availabilityZone: z.string().max(64),
+  totalSlots: z.number().int().min(1).max(4_096),
+  totalVcpus: z.number().int().min(1).max(4_096),
+  totalMemoryMiB: z.number().int().min(1).max(MAX_RESOURCE),
+  capabilities: z.array(z.string().max(128)).max(64),
+});
+
+const HeartbeatSchema = z.object({
+  freeSlots: clamped(4_096),
+  usedSlots: count(4_096),
+  freeVcpus: clamped(4_096),
+  freeMemoryMiB: clamped(MAX_RESOURCE),
+});
+
+const JobUpdateSchema = z.object({
+  status: z.nativeEnum(JobStatus),
+  workerId: workerIdSchema,
+  error: z.string().max(4_000).optional(),
+});
 
 /**
  * Returns a preHandler that enforces Bearer token auth on worker/job routes.
- * Skipped entirely when token is empty (dev mode).
+ * With no token configured it rejects everything, unless BURSTGRID_INSECURE_DEV=true.
  */
 function makeWorkerAuth(token: string): ((req: FastifyRequest, reply: FastifyReply) => Promise<void>) | null {
-  if (!token) return null;
-  const expected = Buffer.from(token);
+  if (!token) {
+    if (insecureDevMode()) return null;
+    return async (req, reply) => {
+      req.log.error('worker auth rejected: BURSTGRID_WORKER_TOKEN is not configured');
+      await reply.status(401).send({ error: 'unauthorized' });
+    };
+  }
+  // Compare fixed-length digests so neither length nor content leaks through timing.
+  const digest = (s: string) => crypto.createHash('sha256').update(s).digest();
+  const expected = digest(token);
   return async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
     const auth = req.headers['authorization'] ?? '';
     const provided = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-    // timingSafeEqual prevents timing attacks on the token comparison
-    if (
-      provided.length !== token.length ||
-      !crypto.timingSafeEqual(expected, Buffer.from(provided))
-    ) {
-      req.log.warn({ ip: req.ip, workerId: (req.params as Record<string, string>)?.id }, 'worker auth rejected');
+    if (!crypto.timingSafeEqual(expected, digest(provided))) {
+      req.log.warn({ ip: req.ip }, 'worker auth rejected');
       await reply.status(401).send({ error: 'unauthorized' });
     }
   };
@@ -40,20 +79,24 @@ export function registerSchedulerRoutes(
   const workerAuth = makeWorkerAuth(workerToken);
   const preHandler = workerAuth ? [workerAuth] : [];
 
-  app.post<{ Body: WorkerRegistration }>('/v1/workers/register', { preHandler }, async (req, reply) => {
-    const { workerId, totalSlots } = req.body;
-    if (!workerId || totalSlots <= 0) {
-      return reply.status(400).send({ error: 'workerId and totalSlots required' });
+  app.post('/v1/workers/register', { preHandler }, async (req, reply) => {
+    const parsed = RegistrationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ error: 'invalid registration', issues: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) });
     }
-    pool.register(req.body);
+    pool.register(parsed.data);
     return reply.status(200).send();
   });
 
-  app.post<{ Params: { id: string }; Body: WorkerHeartbeat }>(
+  app.post<{ Params: { id: string } }>(
     '/v1/workers/:id/heartbeat',
     { preHandler },
     async (req, reply) => {
-      pool.heartbeat({ ...req.body, workerId: req.params.id });
+      const parsed = HeartbeatSchema.safeParse(req.body);
+      if (!parsed.success || !workerIdSchema.safeParse(req.params.id).success) {
+        return reply.status(400).send({ error: 'invalid heartbeat' });
+      }
+      pool.heartbeat({ ...parsed.data, workerId: req.params.id });
       return reply.status(200).send();
     },
   );
@@ -61,6 +104,10 @@ export function registerSchedulerRoutes(
   // SSE stream: the scheduler pushes job assignments to workers over a persistent connection
   app.get<{ Params: { id: string } }>('/v1/workers/:id/stream', { preHandler }, (req, reply) => {
     const workerId = req.params.id;
+    if (!workerIdSchema.safeParse(workerId).success) {
+      reply.status(400).send({ error: 'invalid worker id' });
+      return;
+    }
     if (!pool.hasWorker(workerId)) {
       reply.status(404).send({ error: 'worker not registered' });
       return;
@@ -91,12 +138,16 @@ export function registerSchedulerRoutes(
     });
   });
 
-  app.post<{ Params: { id: string }; Body: JobUpdate }>(
+  app.post<{ Params: { id: string } }>(
     '/v1/jobs/:id/status',
     { preHandler },
     async (req, reply) => {
+      const parsed = JobUpdateSchema.safeParse(req.body);
+      if (!parsed.success || req.params.id.length > 128) {
+        return reply.status(400).send({ error: 'invalid job update' });
+      }
       const jobId = req.params.id;
-      const { status, workerId, error } = req.body;
+      const { status, workerId, error } = parsed.data;
       const meta = opts.cache?.get(jobId);
 
       req.log.info({ jobId, status, workerId, owner: meta?.owner, repo: meta?.repo, tier: meta?.tier, error }, 'job status update');
@@ -140,6 +191,7 @@ export function registerSchedulerRoutes(
   // rather than waiting for the 30s heartbeat stale timeout.
   app.post<{ Params: { id: string } }>('/v1/workers/:id/evict', { preHandler }, async (req, reply) => {
     const workerId = req.params.id;
+    if (!workerIdSchema.safeParse(workerId).success) return reply.status(400).send({ error: 'invalid worker id' });
     const jobs = pool.drainWorkerJobs(workerId);
     for (const job of jobs) {
       req.log.warn({ jobId: job.id, workerId }, 'evicting job to queue (spot termination)');
@@ -149,7 +201,7 @@ export function registerSchedulerRoutes(
     return reply.status(200).send({ requeued: jobs.length });
   });
 
-  app.get('/v1/status', async () => ({
+  app.get('/v1/status', { preHandler }, async () => ({
     connectedWorkers: pool.connectedCount,
     totalFreeSlots: pool.totalFreeSlots,
     queuedJobs: queue.depth,
@@ -162,10 +214,10 @@ export function registerSchedulerRoutes(
   });
   app.get('/health', async (_, reply) => reply.status(200).send({ ok: true }));
 
-  // Dev-only: inject a job directly without a real GitHub webhook or runner token
-  if (process.env.NODE_ENV !== 'production') {
+  // Dev-only: needs BURSTGRID_INSECURE_DEV=true (never in production) and still honours worker auth when a token is set
+  if (insecureDevMode()) {
     interface InjectBody { owner: string; repo: string; runId?: number; labels?: string[]; runnerToken?: string }
-    app.post<{ Body: InjectBody }>('/v1/jobs/inject', async (req, reply) => {
+    app.post<{ Body: InjectBody }>('/v1/jobs/inject', { preHandler }, async (req, reply) => {
       const { owner, repo, runId = 0, labels = ['linux', 'x86_64'], runnerToken = 'dev-token' } = req.body;
       if (!owner || !repo) return reply.status(400).send({ error: 'owner and repo required' });
       const job: Job = {

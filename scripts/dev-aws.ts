@@ -215,6 +215,7 @@ async function main() {
   const { sqsQueueUrl, spotQueueUrl, launchTemplateId, subnetIds } = await seedResources();
 
   Object.assign(process.env, {
+    BURSTGRID_INSECURE_DEV: 'true', // local emulator only: unsigned webhooks, no worker token, job injection
     BURSTGRID_SQS_QUEUE_URL: sqsQueueUrl,
     BURSTGRID_SQS_REGION: REGION,
     BURSTGRID_SPOT_QUEUE_URL: spotQueueUrl,

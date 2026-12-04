@@ -8,14 +8,15 @@
  * Usage:
  *   burstgrid bake-ami --source-ami ami-xxxxxxxx
  *   burstgrid bake-ami --source-ami ami-xxxxxxxx --bucket my-bucket --region us-east-1
+ *   burstgrid bake-ami --source-ami ami-yyyyyyyy --arch x86_64   (writes worker_ami_x86)
  *
  * Requires:
  *   - packer (https://developer.hashicorp.com/packer/install)
- *   - rootfs-arm64.img.gz + vmlinux-aarch64 already uploaded to the S3 bucket
+ *   - rootfs-<arch>.img.gz + vmlinux-<aarch64|x86_64> already uploaded to the S3 bucket
  *     (run `burstgrid build --push` first, or scripts/build-rootfs.sh manually)
  *
  * On success, writes the new AMI ID into deploy/terraform/terraform.tfvars'
- * worker_ami field so the next `burstgrid deploy` picks it up.
+ * worker_ami field (worker_ami_x86 for --arch x86_64) so the next `burstgrid deploy` picks it up.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -43,11 +44,14 @@ const tfDir = path.join(root, 'deploy', 'terraform');
 const sourceAmi = opt('source-ami');
 const bucket = opt('bucket') ?? process.env.BURSTGRID_S3_BUCKET ?? bucketFromTfvars(tfDir);
 const region = opt('region') ?? process.env.AWS_REGION ?? 'us-east-1';
+const arch = opt('arch') ?? 'arm64';
+if (arch !== 'arm64' && arch !== 'x86_64') bail('--arch must be arm64 or x86_64.');
+const tfvarsKey = arch === 'x86_64' ? 'worker_ami_x86' : 'worker_ami';
 
 if (!sourceAmi) {
   bail(
     'Missing --source-ami.',
-    '  Pass the stock Ubuntu 24.04 ARM64 AMI to build from (the same one used for scheduler_ami/worker_ami before baking).',
+    '  Pass the stock Ubuntu 24.04 AMI to build from (ARM64 by default; the AMD64 one with --arch x86_64).',
   );
 }
 if (!bucket) {
@@ -78,6 +82,7 @@ const build = spawnSync('packer', [
   'build',
   '-var', `region=${region}`,
   '-var', `source_ami=${sourceAmi}`,
+  '-var', `arch=${arch}`,
   '-var', `s3_artifacts_bucket=${bucket}`,
   templatePath,
 ], { stdio: 'inherit', cwd: packerDir });
@@ -103,12 +108,12 @@ if (!amiId) {
 const tfvarsPath = path.join(tfDir, 'terraform.tfvars');
 if (fs.existsSync(tfvarsPath)) {
   const content = fs.readFileSync(tfvarsPath, 'utf-8');
-  const updated = /^worker_ami\s*=/m.test(content)
-    ? content.replace(/^worker_ami\s*=.*$/m, `worker_ami          = "${amiId}"`)
-    : `${content}\nworker_ami          = "${amiId}"\n`;
+  const updated = new RegExp(`^${tfvarsKey}\\s*=`, 'm').test(content)
+    ? content.replace(new RegExp(`^${tfvarsKey}\\s*=.*$`, 'm'), `${tfvarsKey} = "${amiId}"`)
+    : `${content}\n${tfvarsKey} = "${amiId}"\n`;
   fs.writeFileSync(tfvarsPath, updated, 'utf-8');
   console.log(`\n[bake-ami] Baked ${amiId} and wrote it to ${path.relative(root, tfvarsPath)}`);
 } else {
-  console.log(`\n[bake-ami] Baked ${amiId} — no terraform.tfvars found, set worker_ami manually.`);
+  console.log(`\n[bake-ami] Baked ${amiId} — no terraform.tfvars found, set ${tfvarsKey} manually.`);
 }
 console.log('[bake-ami] Run `npx burstgrid deploy` to roll it out.\n');

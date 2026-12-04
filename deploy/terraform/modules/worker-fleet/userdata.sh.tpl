@@ -213,6 +213,9 @@ for IMG_NAME in ubuntu-docker; do
   fi
 done
 
+# ── Operator-supplied bootstrap (worker_extra_user_data) ──────────────────────
+${extra_user_data}
+
 # ── Systemd service ───────────────────────────────────────────────────────────
 cat > /etc/systemd/system/burstgrid-worker.service << EOF
 [Unit]
@@ -236,6 +239,10 @@ Environment=BURSTGRID_IMAGE_DIR=/var/lib/burstgrid/images
 Environment=BURSTGRID_WORKER_TOKEN=$WORKER_TOKEN
 Environment=AWS_REGION=$REGION
 Environment=AWS_AZ=$AZ
+Environment=BURSTGRID_FLEET=${fleet_name}
+%{ for k, v in extra_environment ~}
+Environment="${k}=${v}"
+%{ endfor ~}
 %{ if otel_collector_enabled ~}
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 %{ endif ~}

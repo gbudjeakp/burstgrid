@@ -25,10 +25,20 @@ packer {
 }
 
 variable "region"              { type = string }
-variable "source_ami"          { type = string } # stock Ubuntu 24.04 ARM64 AMI
+variable "source_ami"          { type = string } # stock Ubuntu 24.04 AMI matching `arch`
+variable "arch" {
+  description = "CPU architecture to bake: arm64 or x86_64. The S3 rootfs/vmlinux for that arch must already be uploaded."
+  type        = string
+  default     = "arm64"
+  validation {
+    condition     = contains(["arm64", "x86_64"], var.arch)
+    error_message = "arch must be arm64 or x86_64."
+  }
+}
 variable "instance_type" {
-  type    = string
-  default = "c6g.large" # build host only — bare metal not needed to bake the image
+  description = "Build host only — bare metal not needed to bake the image. Defaults to c6g.large (arm64) or c6i.large (x86_64)."
+  type        = string
+  default     = ""
 }
 variable "s3_artifacts_bucket" { type = string }
 variable "firecracker_version" {
@@ -45,16 +55,21 @@ variable "otelcol_version" {
   default     = "0.116.0"
 }
 
+locals {
+  is_arm = var.arch == "arm64"
+}
+
 source "amazon-ebs" "worker" {
   region        = var.region
   source_ami    = var.source_ami
-  instance_type = var.instance_type
+  instance_type = var.instance_type != "" ? var.instance_type : (local.is_arm ? "c6g.large" : "c6i.large")
   ssh_username  = "ubuntu"
-  ami_name      = "burstgrid-worker-{{timestamp}}"
-  ami_description = "BurstGrid worker - pre-baked Firecracker + runner + vmlinux + rootfs.img"
+  ami_name      = "burstgrid-worker-${var.arch}-{{timestamp}}"
+  ami_description = "BurstGrid worker (${var.arch}) - pre-baked Firecracker + runner + vmlinux + rootfs.img"
   tags = {
-    Name              = "burstgrid-worker-baked"
+    Name              = "burstgrid-worker-baked-${var.arch}"
     "burstgrid:role"  = "runner-ami"
+    "burstgrid:arch"  = var.arch
   }
 }
 
@@ -67,6 +82,10 @@ build {
       "FIRECRACKER_VERSION=${var.firecracker_version}",
       "RUNNER_VERSION=${var.runner_version}",
       "OTELCOL_VERSION=${var.otelcol_version}",
+      "FC_ARCH=${local.is_arm ? "aarch64" : "x86_64"}",
+      "RUNNER_ARCH=${local.is_arm ? "arm64" : "x64"}",
+      "OTEL_ARCH=${local.is_arm ? "arm64" : "amd64"}",
+      "ROOTFS_ARCH=${var.arch}",
     ]
     inline = [
       "set -euo pipefail",
@@ -74,16 +93,16 @@ build {
       "sudo apt-get update -y",
       "sudo apt-get install -y --no-install-recommends curl ca-certificates unzip git jq build-essential libssl-dev iproute2 iptables",
 
-      # AWS CLI v2 (ARM64)
-      "curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip -o /tmp/awscliv2.zip",
+      # AWS CLI v2
+      "curl -fsSL https://awscli.amazonaws.com/awscli-exe-linux-$FC_ARCH.zip -o /tmp/awscliv2.zip",
       "unzip -q /tmp/awscliv2.zip -d /tmp/awscliv2",
       "sudo /tmp/awscliv2/aws/install",
       "rm -rf /tmp/awscliv2 /tmp/awscliv2.zip",
 
       # Firecracker binary
-      "curl -fsSL https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-aarch64.tgz | tar -xz -C /tmp",
-      "sudo install -m755 /tmp/release-$FIRECRACKER_VERSION-aarch64/firecracker-$FIRECRACKER_VERSION-aarch64 /usr/local/bin/firecracker",
-      "rm -rf /tmp/release-$FIRECRACKER_VERSION-aarch64",
+      "curl -fsSL https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-$FC_ARCH.tgz | tar -xz -C /tmp",
+      "sudo install -m755 /tmp/release-$FIRECRACKER_VERSION-$FC_ARCH/firecracker-$FIRECRACKER_VERSION-$FC_ARCH /usr/local/bin/firecracker",
+      "rm -rf /tmp/release-$FIRECRACKER_VERSION-$FC_ARCH",
 
       # Node.js 24 (worker-agent runtime)
       "curl -fsSL https://deb.nodesource.com/setup_24.x | sudo bash -",
@@ -91,20 +110,20 @@ build {
 
       # GitHub Actions runner
       "sudo mkdir -p /opt/actions-runner && cd /opt/actions-runner",
-      "curl -fsSLO https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/actions-runner-linux-arm64-$RUNNER_VERSION.tar.gz",
-      "sudo tar xzf actions-runner-linux-arm64-$RUNNER_VERSION.tar.gz",
+      "curl -fsSLO https://github.com/actions/runner/releases/download/v$RUNNER_VERSION/actions-runner-linux-$RUNNER_ARCH-$RUNNER_VERSION.tar.gz",
+      "sudo tar xzf actions-runner-linux-$RUNNER_ARCH-$RUNNER_VERSION.tar.gz",
       "sudo ./bin/installdependencies.sh",
-      "rm -f actions-runner-linux-arm64-$RUNNER_VERSION.tar.gz",
+      "rm -f actions-runner-linux-$RUNNER_ARCH-$RUNNER_VERSION.tar.gz",
 
       # OpenTelemetry Collector Contrib — config is supplied by the operator at
       # deployment time; baking the binary keeps first-worker telemetry intact.
-      "curl -fsSL https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v$${OTELCOL_VERSION}/otelcol-contrib_$${OTELCOL_VERSION}_linux_arm64.tar.gz | sudo tar -xz -C /usr/local/bin otelcol-contrib",
+      "curl -fsSL https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v$${OTELCOL_VERSION}/otelcol-contrib_$${OTELCOL_VERSION}_linux_$${OTEL_ARCH}.tar.gz | sudo tar -xz -C /usr/local/bin otelcol-contrib",
 
       # vmlinux + default rootfs.img baked in - userdata.sh.tpl skips S3 if these exist
       "sudo mkdir -p /var/lib/burstgrid",
-      "VMLINUX_KEY=vmlinux-aarch64",
+      "VMLINUX_KEY=vmlinux-$FC_ARCH",
       "/usr/local/bin/aws s3 cp s3://$S3_BUCKET/$VMLINUX_KEY /var/lib/burstgrid/vmlinux || { VMLINUX_KEY=vmlinux; /usr/local/bin/aws s3 cp s3://$S3_BUCKET/$VMLINUX_KEY /var/lib/burstgrid/vmlinux; }",
-      "/usr/local/bin/aws s3 cp s3://$S3_BUCKET/rootfs-arm64.img.gz /tmp/rootfs.img.gz",
+      "/usr/local/bin/aws s3 cp s3://$S3_BUCKET/rootfs-$ROOTFS_ARCH.img.gz /tmp/rootfs.img.gz",
       "gunzip -c /tmp/rootfs.img.gz | sudo tee /var/lib/burstgrid/rootfs.img > /dev/null",
       "rm /tmp/rootfs.img.gz",
 
@@ -114,7 +133,7 @@ build {
       # isn't tracked here — it's pinned by firecracker_version and fetched from GitHub,
       # not iterated on in S3 the way rootfs.img/vmlinux are.
       "VMLINUX_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key $VMLINUX_KEY --query ETag --output text | tr -d '\\"')",
-      "ROOTFS_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key rootfs-arm64.img.gz --query ETag --output text | tr -d '\\"')",
+      "ROOTFS_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key rootfs-$ROOTFS_ARCH.img.gz --query ETag --output text | tr -d '\\"')",
       "printf 'vmlinux=%s\\nrootfs=%s\\n' \"$VMLINUX_ETAG\" \"$ROOTFS_ETAG\" | sudo tee /var/lib/burstgrid/.baked-versions > /dev/null",
     ]
   }

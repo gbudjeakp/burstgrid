@@ -50,14 +50,33 @@ jobs:
 
 Size via `burstgrid:size=` (small → 8xlarge) and memory tier via `burstgrid:family=compute|general|memory` — see the [docs](https://gbudjeakp.github.io/burstgrid/#config-shape-matrix) for the full table.
 
+## Bin packing and capacity planning
+
+Jobs are placed by 2D (vCPU + memory) best-fit, largest first, and a starving large job can reserve a host to drain. The autoscaler simulates that same placement against current and booting hosts, so it launches for fragmentation and memory pressure, not just summed vCPU. Fleets take an `arch` (`arm64` | `x86_64`), ordered `instanceTypes` for spot-capacity fallback, and an `instanceMemoryMiB` for memory-optimised hosts.
+
+Replay your own job-size mix before choosing fleet sizes: `pnpm bench:pack --histogram mix.json` compares the previous vCPU-only strategy against the current one on cost, utilization and queue wait (options in [scripts/pack-sim.ts](scripts/pack-sim.ts)).
+
 ## Configuration
 
 Config lives in `burstgrid.config.yaml` (or `BURSTGRID_CONFIG=/path/to/config.yaml`) — camelCase keys, every one also settable via env var. Full required/optional reference: [docs site](https://gbudjeakp.github.io/burstgrid/#configuration).
 
 Run `npx burstgrid doctor` before a real test or production rollout — it checks local config and prints exact overrides for safer defaults.
 
+**Environment variables.** Everything is settable by env var or a `.env` file (loaded at startup; real env vars win). `npx burstgrid env` lists every variable with its current value (secrets masked), `npx burstgrid env init` creates `.env` with generated secrets (mode 600), and `npx burstgrid env set KEY=VALUE` adds entries.
+
+**Security defaults.** Authentication fails closed: the scheduler refuses to start without `BURSTGRID_WEBHOOK_SECRET` and `BURSTGRID_WORKER_TOKEN` (24+ chars), unsigned webhooks and unauthenticated workers are rejected, and job injection is off. For local development only, `BURSTGRID_INSECURE_DEV=true` relaxes all three (ignored when `NODE_ENV=production`). **Network security.** Two separate paths, so the worker API is never internet-facing. GitHub reaches a public endpoint that serves only `/webhook/github` (everything else is a 404), accepts connections only from GitHub's published webhook IP ranges (fetched from `api.github.com/meta` at plan time), and is HTTPS when you pass `--domain`/`--zone-id` (Terraform issues the ACM certificate and DNS record). Workers connect privately inside the VPC through an internal ALB that only the worker security group can reach. Webhooks are HMAC-signed and worker routes need the bearer token on top. `npx burstgrid up --domain hooks.example.com --zone-id Z0123456789` sets all of it up.
+
+**Fleet ceiling.** `maxWorkers` is a fleet-wide ceiling (workers report their fleet via `BURSTGRID_FLEET`). Leave it unset for an automatic ceiling: scale-up follows demand (bounded by `BURSTGRID_MAX_QUEUE_DEPTH`) and stops at your account's vCPU/spot quota, learned from launch errors and retried every 30 minutes.
+
 ## Production deploy
 
+One command (needs `aws` and `terraform`; add `--build-images` if the rootfs/kernel aren't in S3 yet, `--bake-ami` for faster worker boot). HTTPS is required: pass `--domain` and `--zone-id` (Route 53) and the certificate and DNS record are created for you, or `--allow-http` for a trial:
+
+```bash
+npx burstgrid up --region us-west-2 --domain hooks.example.com --zone-id Z0123456789
+```
+
+The scheduler is always highly available (ALB plus a multi-AZ self-healing Auto Scaling group, rolled out launch-before-drain), so there is no single instance to lose. It runs the steps below in order and prints the webhook URL and secret lookup at the end. Or run them yourself:
 ```bash
 npx burstgrid setup      # detect VPC/AMI, generate secrets in SSM, write terraform.tfvars
 npx burstgrid bake-ami   # optional — pre-installs Firecracker/runner/rootfs for faster worker boot

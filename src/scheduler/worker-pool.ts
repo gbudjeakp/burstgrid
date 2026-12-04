@@ -2,6 +2,7 @@ import type { ServerResponse } from 'node:http';
 import type { WorkerRegistration, WorkerHeartbeat, JobAssignment, Job } from '../types/index.js';
 import type { RedisWorkerRegistryBackend } from '../backends/redis.js';
 import { logEvent } from '../telemetry/index.js';
+import { hasAll, isSchedulerLabel, pickHost, type Demand, type PackingPolicy, type SimHost } from './packing.js';
 
 const STALE_TIMEOUT_MS = 120_000; // 4× heartbeat jitter budget — event loop saturation under heavy load delays timers
 
@@ -25,6 +26,17 @@ export interface WorkerPlacementPolicy {
   maxPackUtilization?: number;
   /** Hard cap on active jobs per worker, even if slots/vCPU remain. Unset = no cap beyond slots/resources. */
   maxActiveJobsPerWorker?: number;
+  /** A job needing at least this share of a host's vCPU or memory can hold a reservation. Default: 0.25. */
+  largeJobShare?: number;
+  /** Max fraction of connected workers that may be reserved at once. Default: 0.25. */
+  maxReservedFraction?: number;
+  /** Reservation lifetime in ms. Default: 600_000. */
+  reservationTtlMs?: number;
+}
+
+interface Reservation {
+  jobId: string;
+  expiresAt: number;
 }
 
 export class WorkerPool {
@@ -32,6 +44,8 @@ export class WorkerPool {
   private readonly inflightJobs = new Map<string, Map<string, Job>>();
   /** Active job count per 'owner/repo' — used for per-repo concurrency limits. */
   private readonly repoInflight = new Map<string, number>();
+  /** Hosts held back from new placements so a starving large job can eventually fit on them. */
+  private readonly reservations = new Map<string, Reservation>();
   private readonly reapTimer: NodeJS.Timeout;
   private redisWorkers?: RedisWorkerRegistryBackend;
 
@@ -84,6 +98,7 @@ export class WorkerPool {
   unregister(workerId: string): void {
     this.workers.delete(workerId);
     this.inflightJobs.delete(workerId);
+    this.reservations.delete(workerId);
     void this.redisWorkers?.remove(workerId).catch(err =>
       logEvent('pool', 'error', 'Redis worker remove error:', err),
     );
@@ -219,39 +234,105 @@ export class WorkerPool {
   }
 
   /**
-   * Density cap for job placement — beyond this per-host vCPU utilization, prefer a
-   * different worker instead of packing further, so one bare-metal host doesn't absorb
-   * unbounded disk/network contention from too many co-located VMs.
+   * Vector best-fit placement over (vCPU, memory). Workers under the density cap
+   * (maxPackUtilization, a per-host vCPU limit that bounds disk/network contention) are
+   * preferred; the tightest normalized fit wins so load consolidates and idle hosts can reach
+   * zero and be reaped. A worker over the cap is used only if nothing under it fits.
+   * Hosts reserved for a different job are skipped; pass jobId so a job can use its own reservation.
    */
-  /**
-   * Best-fit placement: among workers under the density cap, picks the tightest fit
-   * (least free vCPUs) so load consolidates onto fewer hosts and idle ones can actually
-   * reach zero and be reaped by the autoscaler. Falls back to the least-bad worker over
-   * the cap only if nothing fits under it, rather than rejecting the job outright.
-   */
-  bestWorker(requiredLabels: string[], vcpus: number, memoryMiB: number): string | null {
+  bestWorker(requiredLabels: string[], vcpus: number, memoryMiB: number, jobId?: string): string | null {
     // Strip size and self-hosted labels — size is checked via resource availability
     const capLabels = requiredLabels.filter(l => !isSchedulerLabel(l));
-    let packedId: string | null = null;
-    let packedFreeVcpus = Infinity;
-    let overflowId: string | null = null;
-    let overflowFreeVcpus = Infinity;
-    const maxPackUtilization = this.placement.maxPackUtilization ?? 0.8;
-
+    const eligible: WorkerState[] = [];
     for (const [id, w] of this.workers) {
-      if (w.freeSlots <= 0 || !w.stream?.writable || w.cordoned) continue;
-      if (!this.workerCanAcceptMoreJobs(id)) continue;
-      if (w.freeVcpus < vcpus || w.freeMemoryMiB < memoryMiB) continue;
-      if (!hasAll(w.capabilities, capLabels)) continue;
-
-      const utilizationAfter = 1 - (w.freeVcpus - vcpus) / Math.max(w.totalVcpus, 1);
-      if (utilizationAfter <= maxPackUtilization) {
-        if (w.freeVcpus < packedFreeVcpus) { packedFreeVcpus = w.freeVcpus; packedId = id; }
-      } else if (w.freeVcpus < overflowFreeVcpus) {
-        overflowFreeVcpus = w.freeVcpus; overflowId = id;
-      }
+      if (!w.stream?.writable || w.cordoned || !this.workerCanAcceptMoreJobs(id)) continue;
+      const r = this.activeReservation(id);
+      if (r && r.jobId !== jobId) continue;
+      eligible.push(w);
     }
-    return packedId ?? overflowId;
+    return pickHost(eligible, { vcpus, memoryMiB }, capLabels, this.placement.maxPackUtilization ?? 0.8)?.workerId ?? null;
+  }
+
+  /**
+   * Holds one host back from new placements so a starving large job can eventually fit on it,
+   * instead of small jobs refilling every host first. Picks the capable host closest to fitting.
+   * Returns the reserved worker ID, or null if the job isn't large enough or the budget is spent.
+   */
+  reserveFor(jobId: string, requiredLabels: string[], d: Demand): string | null {
+    this.pruneReservations();
+    for (const [workerId, r] of this.reservations) if (r.jobId === jobId) return workerId;
+
+    const maxFraction = this.placement.maxReservedFraction ?? 0.25;
+    if (this.reservations.size >= Math.max(1, Math.floor(this.connectedCount * maxFraction))) return null;
+
+    const share = this.placement.largeJobShare ?? 0.25;
+    const capLabels = requiredLabels.filter(l => !isSchedulerLabel(l));
+    let bestId: string | null = null;
+    let bestProgress = -1;
+    for (const [id, w] of this.workers) {
+      if (!w.stream?.writable || w.cordoned || this.reservations.has(id)) continue;
+      if (w.totalVcpus < d.vcpus || w.totalMemoryMiB < d.memoryMiB || !hasAll(w.capabilities, capLabels)) continue;
+      if (d.vcpus / w.totalVcpus < share && d.memoryMiB / w.totalMemoryMiB < share) continue;
+      const progress = Math.min(w.freeVcpus / d.vcpus, w.freeMemoryMiB / d.memoryMiB);
+      if (progress > bestProgress) { bestProgress = progress; bestId = id; }
+    }
+    if (!bestId) return null;
+    this.reservations.set(bestId, { jobId, expiresAt: Date.now() + (this.placement.reservationTtlMs ?? 600_000) });
+    logEvent('pool', 'info', `reserved ${bestId} for starving job ${jobId} (${d.vcpus} vCPU / ${d.memoryMiB} MiB)`);
+    return bestId;
+  }
+
+  releaseReservation(jobId: string): void {
+    for (const [workerId, r] of this.reservations) {
+      if (r.jobId === jobId) this.reservations.delete(workerId);
+    }
+  }
+
+  /** Schedulable hosts as plain data, for capacity simulation. Reserved and cordoned hosts are excluded. */
+  placementHosts(): SimHost[] {
+    this.pruneReservations();
+    const hosts: SimHost[] = [];
+    for (const [id, w] of this.workers) {
+      if (!w.stream?.writable || w.cordoned || this.reservations.has(id)) continue;
+      hosts.push({
+        freeSlots: w.freeSlots,
+        freeVcpus: w.freeVcpus,
+        freeMemoryMiB: w.freeMemoryMiB,
+        totalVcpus: w.totalVcpus,
+        totalMemoryMiB: w.totalMemoryMiB,
+        capabilities: w.capabilities,
+        activeJobs: this.inflightJobs.get(id)?.size ?? 0,
+      });
+    }
+    return hosts;
+  }
+
+  private activeReservation(workerId: string): Reservation | undefined {
+    const r = this.reservations.get(workerId);
+    if (r && r.expiresAt <= Date.now()) {
+      this.reservations.delete(workerId);
+      return undefined;
+    }
+    return r;
+  }
+
+  private pruneReservations(): void {
+    for (const id of this.reservations.keys()) this.activeReservation(id);
+  }
+
+  /** Placement settings with defaults applied — lets the autoscaler simulate the same decisions the router makes. */
+  get packingPolicy(): PackingPolicy {
+    return {
+      maxPackUtilization: this.placement.maxPackUtilization ?? 0.8,
+      maxActiveJobsPerWorker: this.placement.maxActiveJobsPerWorker,
+    };
+  }
+
+  /** Registered workers that report this fleet name (BURSTGRID_FLEET); the autoscaler's maxWorkers is measured against this. */
+  fleetWorkerCount(fleet: string): number {
+    let n = 0;
+    for (const w of this.workers.values()) if (w.fleet === fleet) n++;
+    return n;
   }
 
   get connectedCount(): number {
@@ -335,21 +416,11 @@ export class WorkerPool {
     for (const [id, w] of this.workers) {
       if (w.lastSeen < cutoff) {
         this.workers.delete(id);
+        this.reservations.delete(id);
         lostJobs.push(...this.drainWorkerJobs(id));
         logEvent('pool', 'warn', `reaped stale worker ${id}`);
       }
     }
     return lostJobs;
   }
-}
-
-function hasAll(have: string[], want: string[]): boolean {
-  const set = new Set(have);
-  return want.every(l => set.has(l));
-}
-
-// Labels consumed by the scheduler itself — not forwarded to capability matching
-function isSchedulerLabel(l: string): boolean {
-  const lo = l.toLowerCase();
-  return lo.startsWith('burstgrid:size=') || lo.startsWith('burstgrid:image=') || lo === 'self-hosted';
 }

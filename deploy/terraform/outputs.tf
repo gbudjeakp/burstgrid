@@ -1,23 +1,23 @@
 output "scheduler_url" {
-  description = "Base URL for the scheduler — ALB DNS name when scheduler_ha_enabled=true, the EIP otherwise"
-  value       = module.scheduler.scheduler_url
+  description = "Public base URL for the GitHub webhook (https://<scheduler_domain_name> when a domain is configured)"
+  value       = local.webhook_base_url
 }
 
-output "scheduler_public_ip" {
-  description = "Elastic IP of the BurstGrid scheduler — null when scheduler_ha_enabled=true (traffic goes through the ALB instead)"
-  value       = module.scheduler.public_ip
+output "scheduler_worker_url" {
+  description = "Private URL workers use to reach the scheduler (inside the VPC)"
+  value       = var.scheduler_url_override != "" ? var.scheduler_url_override : module.scheduler.worker_url
 }
 
 # Point your GitHub org/repo webhook at this URL, content-type: application/json,
 # events: workflow_job, secret: var.github_webhook_secret
 output "github_webhook_url" {
   description = "GitHub webhook URL — set events=[workflow_job], content-type=application/json"
-  value       = "${module.scheduler.scheduler_url}/webhook/github"
+  value       = "${local.webhook_base_url}/webhook/github"
 }
 
 output "scheduler_health_url" {
-  description = "Health check endpoint"
-  value       = "${module.scheduler.scheduler_url}/health"
+  description = "Health endpoint, reachable only from inside the VPC (the public endpoint serves the webhook path only)"
+  value       = "${var.scheduler_url_override != "" ? var.scheduler_url_override : module.scheduler.worker_url}/health"
 }
 
 output "launch_template_ids" {

@@ -72,11 +72,12 @@ locals {
 module "scheduler" {
   source = "../modules/scheduler"
 
-  vpc_id        = data.aws_vpc.default.id
-  subnet_id     = local.subnet_id
-  ami           = "ami-alpine"
-  instance_type = "t3.micro"
-
+  vpc_id                       = data.aws_vpc.default.id
+  subnet_id                    = local.subnet_id
+  ami                          = "ami-alpine"
+  instance_type                = "t3.micro"
+  webhook_cidrs                = ["0.0.0.0/0"] # local emulator only
+  ha_enabled                   = false         # Floci has no load balancers
   webhook_secret               = "floci-dev-webhook-secret"
   worker_token                 = "floci-dev-worker-token"
   github_token                 = "floci-dev-placeholder-token"

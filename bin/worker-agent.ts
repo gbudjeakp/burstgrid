@@ -4,6 +4,7 @@ import { detectCapabilities, detectWorkerId } from '../src/worker/detect.js';
 import { loadConfig } from '../src/config/index.js';
 import { startWorkerHealthServer } from '../src/worker/health.js';
 import { initTelemetry, logEvent } from '../src/telemetry/index.js';
+import { insecureDevMode } from '../src/config/security.js';
 
 const cfg = loadConfig();
 
@@ -16,6 +17,9 @@ const {
   BURSTGRID_SLOTS,
   BURSTGRID_VCPUS,
   BURSTGRID_MEMORY_MIB,
+  // Held back from advertised capacity for the host OS, agent and Firecracker VMM overhead.
+  BURSTGRID_RESERVED_VCPUS,
+  BURSTGRID_RESERVED_MEMORY_MIB,
   BURSTGRID_CAPABILITIES,
   BURSTGRID_VM_IMAGE = '/var/lib/burstgrid/runner.img',
   BURSTGRID_KERNEL = '/var/lib/burstgrid/vmlinux',
@@ -28,6 +32,9 @@ const {
   BURSTGRID_SECRET_DELIVERY = cfg.worker?.secretDelivery ?? 'mmds',
   BURSTGRID_WORKER_TOKEN = '',
   BURSTGRID_HEALTH_PORT = '9090',
+  // Loopback by default; set 0.0.0.0 only if an external probe must reach the worker.
+  BURSTGRID_HEALTH_HOST = '127.0.0.1',
+  BURSTGRID_FLEET,
   // Run Firecracker through jailer (chroot + dropped-privilege uid/gid). Requires the
   // jailer binary + a writable chroot base dir on the host. Default: false.
   BURSTGRID_USE_JAILER,
@@ -37,8 +44,11 @@ const {
 } = process.env;
 
 const cpuCount = os.cpus().length;
-const totalVcpus   = Number(BURSTGRID_VCPUS   ?? cpuCount);
-const totalMemMiB  = Number(BURSTGRID_MEMORY_MIB ?? Math.floor(os.totalmem() / 1024 / 1024));
+const reservedVcpus = Number(BURSTGRID_RESERVED_VCPUS ?? 0);
+const reservedMemMiB = Number(BURSTGRID_RESERVED_MEMORY_MIB ?? 2_048);
+const totalVcpus   = Number(BURSTGRID_VCPUS   ?? Math.max(1, cpuCount - reservedVcpus));
+// An explicit BURSTGRID_MEMORY_MIB is taken as-is; the detected value has the reserve subtracted.
+const totalMemMiB  = Number(BURSTGRID_MEMORY_MIB ?? Math.max(512, Math.floor(os.totalmem() / 1024 / 1024) - reservedMemMiB));
 // Default slots: half the logical CPUs, min 1
 const defaultSlots = Math.max(1, Math.floor(cpuCount / 2));
 const maxSlots     = Number(BURSTGRID_SLOTS ?? defaultSlots);
@@ -58,9 +68,18 @@ const controller = new AbortController();
 process.once('SIGINT',  () => controller.abort());
 process.once('SIGTERM', () => controller.abort());
 
+if (!BURSTGRID_WORKER_TOKEN && !insecureDevMode()) {
+  console.error('[worker-agent] BURSTGRID_WORKER_TOKEN is not set. Export the scheduler token, or set BURSTGRID_INSECURE_DEV=true for local development.');
+  process.exit(1);
+}
+if (BURSTGRID_WORKER_TOKEN && BURSTGRID_SCHEDULER_URL.startsWith('http://') && !/^http:\/\/(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|internal-[^/]*\.elb\.amazonaws\.com|[^/]*\.(internal|local)(:|\/|$))/.test(BURSTGRID_SCHEDULER_URL)) {
+  logEvent('worker-agent', 'warn', 'BURSTGRID_SCHEDULER_URL is plain http:// to a public address: the worker token travels unencrypted. Put the scheduler behind HTTPS (scheduler_certificate_arn).');
+}
+
 const agent = new WorkerAgent({
   schedulerUrl: BURSTGRID_SCHEDULER_URL,
   workerId,
+  fleet: BURSTGRID_FLEET,
   maxSlots,
   totalVcpus,
   totalMemoryMiB: totalMemMiB,
@@ -80,6 +99,7 @@ const agent = new WorkerAgent({
 const healthServer = startWorkerHealthServer(
   Number(BURSTGRID_HEALTH_PORT),
   () => agent.isReady() && !controller.signal.aborted,
+  BURSTGRID_HEALTH_HOST,
 );
 
 try {

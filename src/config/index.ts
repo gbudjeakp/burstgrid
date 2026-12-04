@@ -4,6 +4,7 @@ import { parse } from 'yaml';
 import { z } from 'zod';
 import type { TierFleet } from '../fleet/autoscaler.js';
 import type { GpuAmiProfile, RootfsImage } from '../types/index.js';
+import { loadDotEnv } from './env.js';
 
 // ─── Zod schema (mirrors BurstGridConfig — validates YAML at startup) ─────────
 
@@ -21,14 +22,21 @@ const TierFleetSchema = z.object({
   sizeTag: z.string(),
   launchTemplateId: z.string(),
   subnetIds: z.array(z.string()),
-  maxWorkers: z.number().int().positive(),
+  maxWorkers: z.number().int().positive().optional(),
   slotsPerWorker: z.number().int().positive(),
   scaleUpThreshold: z.number().int().nonnegative(),
   scaleDownAfterIdleSec: z.number().int().positive().optional(),
   minIdleWorkers: z.number().int().nonnegative().optional(),
   instanceVcpus: z.number().int().positive().optional(),
+  instanceMemoryMiB: z.number().int().positive().optional(),
   gpuAmiId: z.string().optional(),
   instanceType: z.string().optional(),
+  instanceTypes: z.array(z.string()).nonempty().optional(),
+  capabilities: z.array(z.string()).optional(),
+  arch: z.enum(['arm64', 'x86_64']).optional(),
+  maxWorkerAgeSec: z.number().int().positive().optional(),
+  maxScaleDownFraction: z.number().positive().max(1).optional(),
+  minScaleDownPerCycle: z.number().int().positive().optional(),
   capacityType: z.enum(['spot', 'on-demand']).optional(),
 }).strict();
 
@@ -46,6 +54,13 @@ const ConfigSchema = z.object({
     drainTimeoutMs: z.number().int().positive().optional(),
     maxPackUtilization: z.number().positive().max(1).optional(),
     maxActiveJobsPerWorker: z.number().int().positive().optional(),
+    packing: z.object({
+      agingSec: z.number().positive().optional(),
+      reserveAfterSec: z.number().positive().optional(),
+      largeJobShare: z.number().positive().max(1).optional(),
+      maxReservedFraction: z.number().positive().max(1).optional(),
+      reservationTtlSec: z.number().positive().optional(),
+    }).strict().optional(),
     /** Max concurrent jobs per repo. Key is 'owner/repo' or 'owner/*' for org-wide. */
     concurrencyLimits: z.record(z.string(), z.number().int().positive()).optional(),
     /** Default max concurrent jobs for any repo not matched by concurrencyLimits. Unlimited if absent. */
@@ -93,6 +108,19 @@ export interface BurstGridConfig {
     maxPackUtilization?: number;
     /** Max active jobs placed on one worker, even if slots/vCPU remain. Useful to cap spot interruption blast radius. */
     maxActiveJobsPerWorker?: number;
+    /** Bin-packing tuning for the router (all optional; defaults suit most fleets). */
+    packing?: {
+      /** Queue wait after which a job skips size ordering and goes oldest-first. Default: 60. */
+      agingSec?: number;
+      /** Queue wait after which an unplaced large job may reserve a host to drain for it. Default: 30. */
+      reserveAfterSec?: number;
+      /** Min share of a host's vCPU or memory for a job to count as "large" and reserve a host. Default: 0.25. */
+      largeJobShare?: number;
+      /** Max fraction of connected workers reserved at once. Default: 0.25. */
+      maxReservedFraction?: number;
+      /** Reservation lifetime. Default: 600. */
+      reservationTtlSec?: number;
+    };
     /** Per-repo job concurrency caps. Key: 'owner/repo' or 'owner/*' (org-wide). */
     concurrencyLimits?: Record<string, number>;
     /** Global default max concurrent jobs per repo when no specific limit matches. */
@@ -135,6 +163,7 @@ export interface BurstGridConfig {
 }
 
 export function loadConfig(configPath?: string): BurstGridConfig {
+  loadDotEnv();
   const filePath = configPath
     ?? process.env.BURSTGRID_CONFIG
     ?? process.env.BURSTGRID_CONFIG_PATH   // alias accepted for compatibility

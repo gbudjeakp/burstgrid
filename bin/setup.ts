@@ -22,6 +22,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import readline from 'node:readline/promises';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -34,7 +35,7 @@ function opt(name: string): string | undefined {
 }
 
 const force  = flag('force');
-const region = opt('region') ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION;
+let region: string | undefined = opt('region') ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION;
 const amiOverride = opt('ami');
 const domain = opt('domain');
 const zoneId = opt('zone-id');
@@ -55,7 +56,8 @@ if (secretSource !== 'ssm' && secretSource !== 'terraform') {
 // ── AWS CLI helper ────────────────────────────────────────────────────────────
 
 function awsCli(cliArgs: string[], failHint: string): string {
-  const all = region ? [...cliArgs, '--region', region] : cliArgs;
+  // Account and region-list lookups run before a region is chosen; us-east-1 always answers them.
+  const all = [...cliArgs, '--region', region ?? 'us-east-1'];
   const result = spawnSync('aws', all, { encoding: 'utf-8' });
 
   if (result.error) {
@@ -118,7 +120,38 @@ try {
 }
 
 const accountId      = identity!.Account;
-const resolvedRegion = region ?? 'us-east-1';
+
+// Ask for a region unless --region / AWS_REGION supplied one. Lists the regions enabled for this account.
+async function chooseRegion(): Promise<string> {
+  if (!process.stdin.isTTY) {
+    bail('No region given.', '  Pass --region <name> (for example us-west-2) or set AWS_REGION.');
+  }
+  const names = awsCli(
+    ['ec2', 'describe-regions', '--query', 'Regions[].RegionName', '--output', 'text'],
+    'Could not list AWS regions.',
+  ).split(/\s+/).filter(Boolean).sort();
+  const configured = spawnSync('aws', ['configure', 'get', 'region'], { encoding: 'utf-8' }).stdout?.trim() || undefined;
+
+  console.log('\nWhich AWS region should BurstGrid run in?\n');
+  names.forEach((n, i) => console.log(`  ${String(i + 1).padStart(2)}) ${n}${n === configured ? '   (your aws configure default)' : ''}`));
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  for (;;) {
+    let answer: string;
+    try {
+      answer = (await rl.question(`\nNumber or region name${configured ? ` [${configured}]` : ''}: `)).trim();
+    } catch {
+      rl.close();
+      bail('No region selected.', '  Pass --region <name> to skip the prompt.');
+    }
+    const pick = answer === '' && configured ? configured : names.includes(answer) ? answer : names[Number(answer) - 1];
+    if (pick) { rl.close(); return pick; }
+    console.log(`  "${answer}" is not in the list.`);
+  }
+}
+
+region ??= await chooseRegion();
+const resolvedRegion = region;
 ok('Account', `${accountId} (${resolvedRegion})`);
 
 // 2. Default VPC

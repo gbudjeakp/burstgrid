@@ -14,7 +14,7 @@
  *   --push            Upload to S3 after build
  *   --bucket <name>   S3 bucket (falls back to BURSTGRID_S3_BUCKET or terraform.tfvars)
  *   --prefix <key>    S3 key prefix (default: rootfs/)
- *   --region <name>   AWS region (default: us-east-1 or AWS_REGION)
+ *   --region <name>   AWS region (default: aws_region from terraform.tfvars, then AWS_REGION)
  *   --dry-run         Show what would happen without doing it
  */
 
@@ -22,7 +22,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveImageName, resolveOutputPath, resolveS3Key, bucketFromTfvars } from '../src/build/index.js';
+import { resolveImageName, resolveOutputPath, resolveS3Key, bucketFromTfvars, regionFromTfvars } from '../src/build/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -54,7 +54,7 @@ const name   = opt('name') ?? resolveImageName(dockerfilePath);
 const out    = resolveOutputPath(name, opt('out'));
 const size   = opt('size') ?? '2G';
 const prefix = opt('prefix') ?? 'rootfs/';
-const region = opt('region') ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
+const region = opt('region') ?? regionFromTfvars(path.join(root, 'deploy', 'terraform')) ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
 const bucket = push
   ? (opt('bucket') ?? process.env.BURSTGRID_S3_BUCKET ?? bucketFromTfvars(path.join(root, 'deploy', 'terraform')))
   : undefined;

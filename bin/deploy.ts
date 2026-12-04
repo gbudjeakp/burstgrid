@@ -9,7 +9,7 @@
  *   --bucket   <name>   S3 bucket to upload scheduler.mjs + worker-agent.mjs into.
  *                       Falls back to BURSTGRID_S3_BUCKET env var or auto-detected from
  *                       deploy/terraform/terraform.tfvars.
- *   --region   <name>   AWS region (default: us-east-1 or AWS_REGION env var).
+ *   --region   <name>   AWS region (default: aws_region from terraform.tfvars, then AWS_REGION).
  *   --prefix   <key>    S3 key prefix (default: empty).
  *   --terraform <dir>   Run `terraform apply -auto-approve` in this directory after upload.
  *                       Defaults to deploy/terraform if it exists and --no-terraform is not set.
@@ -47,6 +47,12 @@ function bucketFromTfvars(dir: string): string | undefined {
   return match?.[1];
 }
 
+function regionFromTfvars(dir: string): string | undefined {
+  const tfvars = path.join(dir, 'terraform.tfvars');
+  if (!fs.existsSync(tfvars)) return undefined;
+  return fs.readFileSync(tfvars, 'utf-8').match(/^\s*aws_region\s*=\s*"([^"]+)"/m)?.[1];
+}
+
 const bucket = opt('bucket')
   ?? process.env.BURSTGRID_S3_BUCKET
   ?? bucketFromTfvars(path.join(root, 'deploy', 'terraform'));
@@ -59,7 +65,7 @@ if (!bucket) {
   process.exit(1);
 }
 
-const region  = opt('region') ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
+const region  = opt('region') ?? regionFromTfvars(path.join(root, 'deploy', 'terraform')) ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
 const prefix  = opt('prefix') ? opt('prefix')!.replace(/\/$/, '') + '/' : '';
 const tfDir   = opt('terraform') ?? path.join(root, 'deploy', 'terraform');
 const runTf   = !noTf && fs.existsSync(tfDir);

@@ -23,7 +23,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bucketFromTfvars } from '../src/build/index.js';
+import { bucketFromTfvars, regionFromTfvars } from '../src/build/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -43,7 +43,7 @@ function bail(...lines: string[]): never {
 const tfDir = path.join(root, 'deploy', 'terraform');
 const sourceAmi = opt('source-ami');
 const bucket = opt('bucket') ?? process.env.BURSTGRID_S3_BUCKET ?? bucketFromTfvars(tfDir);
-const region = opt('region') ?? process.env.AWS_REGION ?? 'us-east-1';
+const region = opt('region') ?? regionFromTfvars(tfDir) ?? process.env.AWS_REGION ?? 'us-east-1';
 const arch = opt('arch') ?? 'arm64';
 if (arch !== 'arm64' && arch !== 'x86_64') bail('--arch must be arm64 or x86_64.');
 const tfvarsKey = arch === 'x86_64' ? 'worker_ami_x86' : 'worker_ami';

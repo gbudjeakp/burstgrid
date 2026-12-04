@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.16.0](https://github.com/gbudjeakp/burstgrid/compare/v1.15.2...v1.16.0) (2026-12-04)
+
+
+### Features
+
+* HA-only scheduler, secure ingress, vector bin packing, one-command setup ([#62](https://github.com/gbudjeakp/burstgrid/issues/62)) ([22ed9ec](https://github.com/gbudjeakp/burstgrid/commit/22ed9ecbe354089b3938a55b72ecd1cec5461bcc))
+
 ## [1.15.2](https://github.com/gbudjeakp/burstgrid/compare/v1.15.1...v1.15.2) (2026-12-01)
 
 

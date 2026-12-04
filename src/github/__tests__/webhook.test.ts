@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import crypto from 'node:crypto';
 import Fastify from 'fastify';
 import { JobQueue } from '../../scheduler/queue.js';
@@ -7,6 +7,7 @@ import { AppClientRegistry } from '../runner.js';
 import type { AppClient } from '../runner.js';
 
 const SECRET = 'test-webhook-secret';
+afterEach(() => vi.unstubAllEnvs());
 
 function sign(body: string): string {
   return 'sha256=' + crypto.createHmac('sha256', SECRET).update(body).digest('hex');
@@ -68,8 +69,17 @@ describe('verifySignature', () => {
     expect(verifySignature(SECRET, 'sha256=short', Buffer.from('body'))).toBe(false);
   });
 
-  it('allows all requests when secret is empty (dev mode)', () => {
+  it('rejects every request when the secret is empty (fails closed)', () => {
+    expect(verifySignature('', undefined, Buffer.from('body'))).toBe(false);
+    expect(verifySignature('', 'sha256=' + 'a'.repeat(64), Buffer.from('body'))).toBe(false);
+  });
+
+  it('allows unsigned requests with an empty secret only in explicit dev mode', () => {
+    vi.stubEnv('BURSTGRID_INSECURE_DEV', 'true');
     expect(verifySignature('', undefined, Buffer.from('body'))).toBe(true);
+    vi.stubEnv('NODE_ENV', 'production');
+    expect(verifySignature('', undefined, Buffer.from('body'))).toBe(false);
+    vi.unstubAllEnvs();
   });
 });
 
@@ -169,7 +179,8 @@ describe('POST /webhook/github', () => {
     expect(mockClient.createRunnerToken).toHaveBeenCalledWith('org', 'repo');
   });
 
-  it('accepts requests when no webhook secret is configured (dev mode)', async () => {
+  it('accepts requests when no webhook secret is configured and dev mode is explicit', async () => {
+    vi.stubEnv('BURSTGRID_INSECURE_DEV', 'true');
     const { app, queue } = buildApp('');
     const body = JSON.stringify(workflowJobPayload('queued'));
 

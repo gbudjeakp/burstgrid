@@ -8,6 +8,8 @@ const HELP = `
 Usage: burstgrid <command> [options]
 
 Commands:
+  up        One command: setup, images, deploy, init and doctor (add --build-images, --bake-ami)
+  env       List, create (.env with generated secrets) and set environment variables
   scheduler Start the scheduler process
   worker    Start the worker agent process
   setup     Auto-detect VPC/subnet/AMI and write deploy/terraform/terraform.tfvars
@@ -41,6 +43,12 @@ switch (cmd) {
   case 'worker':
   case 'worker-agent':
     await import(path.join(__dirname, `worker-agent${ext}`));
+    break;
+  case 'up':
+    await import(path.join(__dirname, `up${ext}`));
+    break;
+  case 'env':
+    await import(path.join(__dirname, `env${ext}`));
     break;
   case 'setup':
     await import(path.join(__dirname, `setup${ext}`));

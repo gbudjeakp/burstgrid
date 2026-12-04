@@ -11,11 +11,6 @@ variable "vpc_id" {
   type        = string
 }
 
-variable "scheduler_subnet_id" {
-  description = "Public subnet for the scheduler (needs inbound access from GitHub webhook IPs)"
-  type        = string
-}
-
 variable "nat_subnet_id" {
   description = "Public subnet for the fck-nat instance — must have an internet gateway route"
   type        = string
@@ -42,6 +37,37 @@ variable "worker_ami" {
   type        = string
 }
 
+# ── Additional worker settings ─────────────────────────────────────────────────
+
+variable "worker_ami_x86" {
+  description = "Worker AMI for fleets with arch = \"x86_64\" (bake with `burstgrid bake-ami --arch x86_64`). Required only if any fleet sets arch = \"x86_64\" without its own ami."
+  type        = string
+  default     = ""
+}
+
+variable "worker_subnet_cidrs" {
+  description = "CIDR blocks for the private worker subnets, one per availability zone. AZs are the first N zones of aws_region, so changing the region needs no other edits — but pick CIDRs free in your VPC."
+  type        = list(string)
+  default     = ["172.31.96.0/20", "172.31.112.0/20", "172.31.128.0/20"]
+}
+
+variable "worker_extra_environment" {
+  description = "Extra environment variables for the worker-agent systemd unit, e.g. { BURSTGRID_REGISTRY_MIRROR = \"http://10.0.0.5:5000\" } for an in-VPC pull-through cache."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for k, v in var.worker_extra_environment : can(regex("^[A-Z_][A-Z0-9_]*$", k)) && !can(regex("[\"$`\\\\\\n]", v))])
+    error_message = "worker_extra_environment keys must be UPPER_SNAKE_CASE and values must not contain quotes, backslashes, backticks, $ or newlines (they are written into a systemd unit)."
+  }
+}
+
+variable "worker_extra_user_data" {
+  description = "Shell snippet run as root on each worker after the base bootstrap and before the agent starts. Use it to wire org-specific tooling such as package/Nix cache config or CA certificates."
+  type        = string
+  default     = ""
+}
+
 # ── Instance types ─────────────────────────────────────────────────────────────
 
 variable "scheduler_instance_type" {
@@ -60,11 +86,16 @@ variable "fleets" {
     name                  = string              # e.g. "medium" — must be unique
     instance_type         = string              # e.g. "m6g.large"
     slots_per_worker      = number              # concurrent jobs per host
-    max_workers           = number              # autoscaler ceiling
+    max_workers           = optional(number)    # ceiling on total workers; unset = auto (demand + learned account quota)
     scale_up_threshold    = optional(number, 1) # queued jobs before launching a new host
     capacity_type         = optional(string, "spot")
-    scale_down_after_idle = optional(number, 300) # seconds idle before termination
-    min_idle_workers      = optional(number, 0)   # warm standbys to keep alive
+    scale_down_after_idle = optional(number, 300)     # seconds idle before termination
+    min_idle_workers      = optional(number, 0)       # warm standbys to keep alive
+    arch                  = optional(string, "arm64") # "arm64" or "x86_64"; selects the AMI and which jobs may trigger this fleet
+    ami                   = optional(string)          # overrides worker_ami / worker_ami_x86 for this fleet
+    instance_types        = optional(list(string))    # extra types to try on capacity errors; must match instance_type's vCPU/memory shape
+    instance_vcpus        = optional(number)          # host vCPUs for scale-up math; default slots_per_worker x job vCPUs
+    instance_memory_mib   = optional(number)          # host memory for scale-up math; default 2 GiB per vCPU
   }))
   default = [
     {
@@ -98,7 +129,7 @@ variable "github_app_id" {
 # ── Secrets ────────────────────────────────────────────────────────────────────
 
 variable "scheduler_url_override" {
-  description = "Override the scheduler URL baked into worker launch templates (e.g. if using a stable EIP separate from the Terraform-managed one)"
+  description = "Override the URL workers use to reach the scheduler. Default is the private address inside the VPC (internal ALB, or the instance's private IP); only set this for a scheduler you run elsewhere."
   type        = string
   default     = ""
 }
@@ -155,20 +186,48 @@ variable "otel_collector_version" {
 
 # ── Scheduler availability ──────────────────────────────────────────────────────
 
-variable "scheduler_ha_enabled" {
-  description = "Run the scheduler behind an ALB + self-healing ASG (desired=1) instead of a single EC2 instance with a directly-associated EIP. Default false — identical behavior to the original single-instance design. The ASG relaunches the scheduler automatically on an EC2 status-check or ALB health-check failure, no manual terraform apply or EIP reassociation needed. Does not provide zero-downtime rolling deploys — only failure recovery."
+variable "scheduler_certificate_arn" {
+  description = "Existing ACM certificate ARN for the public webhook ALB. Ignored when scheduler_domain_name + route53_zone_id are set, which create and validate a certificate for you."
+  type        = string
+  default     = ""
+}
+
+variable "scheduler_domain_name" {
+  description = "DNS name for the GitHub webhook endpoint, e.g. burstgrid.example.com. With route53_zone_id, Terraform issues and DNS-validates an ACM certificate and creates the alias record, so the webhook is served over HTTPS with no manual steps."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.scheduler_domain_name == "" || var.route53_zone_id != ""
+    error_message = "scheduler_domain_name requires route53_zone_id."
+  }
+}
+
+variable "scheduler_allow_http" {
+  description = "Serve the webhook over plain HTTP when no domain/certificate is configured. Payloads are HMAC-signed and IP-restricted but readable on the wire, so leave this false outside of trials."
   type        = bool
   default     = false
 }
 
-variable "scheduler_subnet_ids" {
-  description = "Public subnets (2+, different AZs) for the scheduler ALB. Required when scheduler_ha_enabled=true since ALB requires multi-AZ subnets. Ignored otherwise."
+variable "route53_zone_id" {
+  description = "Route 53 hosted zone ID that contains scheduler_domain_name."
+  type        = string
+  default     = ""
+}
+
+variable "webhook_ingress_cidrs" {
+  description = "IPv4 CIDRs allowed to reach the public webhook endpoint. Default (null) pulls GitHub's published webhook ranges ('hooks' in https://api.github.com/meta) at plan time, so only GitHub can connect; re-run apply to refresh them. Set explicitly for GitHub Enterprise Server or an allow-listed proxy. Workers never use this path: they connect privately inside the VPC."
   type        = list(string)
-  default     = []
+  default     = null
+}
+
+variable "scheduler_subnet_ids" {
+  description = "Public subnets in at least two availability zones. The scheduler always runs behind an ALB with a self-healing Auto Scaling group that spans them, so losing an AZ or an instance recovers without intervention, and a new version is rolled out by launching the replacement before the old instance is drained."
+  type        = list(string)
 
   validation {
-    condition     = !var.scheduler_ha_enabled || length(var.scheduler_subnet_ids) >= 2
-    error_message = "scheduler_subnet_ids must include at least 2 subnets in different AZs when scheduler_ha_enabled is true."
+    condition     = length(var.scheduler_subnet_ids) >= 2
+    error_message = "scheduler_subnet_ids must include public subnets in at least 2 availability zones."
   }
 }
 

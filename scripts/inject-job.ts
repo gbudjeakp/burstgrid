@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Inject a test job into a running BurstGrid scheduler.
- * Only works when NODE_ENV !== 'production' (scheduler must expose /v1/jobs/inject).
+ * Only works when the scheduler runs with BURSTGRID_INSECURE_DEV=true (and NODE_ENV !== 'production').
+ * Set BURSTGRID_WORKER_TOKEN if the scheduler has one.
  *
  * Usage:
  *   node --import tsx/esm scripts/inject-job.ts [options]
@@ -36,7 +37,10 @@ for (let i = 0; i < count; i++) {
   const body = { owner, repo, runId: Date.now() + i, labels };
   const res  = await fetch(`${url}/v1/jobs/inject`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(process.env.BURSTGRID_WORKER_TOKEN ? { Authorization: `Bearer ${process.env.BURSTGRID_WORKER_TOKEN}` } : {}),
+    },
     body: JSON.stringify(body),
   });
 

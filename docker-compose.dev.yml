@@ -33,6 +33,7 @@ services:
       - "8080:8080"
     environment:
       NODE_ENV: development
+      BURSTGRID_INSECURE_DEV: "true"
       BURSTGRID_WEBHOOK_SECRET: ""
       BURSTGRID_ADDR: "0.0.0.0"
       BURSTGRID_PORT: "8080"
@@ -48,6 +49,7 @@ services:
       context: .
       target: worker
     environment:
+      BURSTGRID_INSECURE_DEV: "true"
       BURSTGRID_MODE: simulate
       BURSTGRID_SCHEDULER_URL: http://scheduler:8080
       BURSTGRID_WORKER_ID: local-worker-1

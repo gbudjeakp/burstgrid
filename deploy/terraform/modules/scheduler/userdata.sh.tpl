@@ -117,6 +117,8 @@ EnvironmentFile=/opt/burstgrid/.env
 ExecStart=/usr/bin/node /opt/burstgrid/scheduler.mjs
 Restart=always
 RestartSec=5
+# The scheduler drains in-flight work on SIGTERM for up to drainTimeoutMs (default 300 s).
+TimeoutStopSec=330
 StandardOutput=journal
 StandardError=journal
 

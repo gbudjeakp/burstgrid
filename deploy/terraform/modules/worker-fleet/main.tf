@@ -1,6 +1,18 @@
 variable "vpc_id" { type = string }
 variable "subnet_ids" { type = list(string) }
 variable "ami" { type = string }
+variable "ami_x86" {
+  type    = string
+  default = ""
+}
+variable "extra_environment" {
+  type    = map(string)
+  default = {}
+}
+variable "extra_user_data" {
+  type    = string
+  default = ""
+}
 variable "scheduler_url" { type = string }
 variable "worker_token" {
   type      = string
@@ -23,9 +35,11 @@ variable "fleets" {
     name               = string
     instance_type      = string
     slots_per_worker   = number
-    max_workers        = number
+    max_workers        = optional(number)
     scale_up_threshold = optional(number, 1)
     capacity_type      = optional(string, "spot")
+    arch               = optional(string, "arm64")
+    ami                = optional(string)
   }))
 }
 
@@ -167,7 +181,7 @@ resource "aws_launch_template" "fleet" {
   for_each = { for f in var.fleets : f.name => f }
 
   name_prefix   = "burstgrid-${each.key}-"
-  image_id      = var.ami
+  image_id      = each.value.ami != null ? each.value.ami : (each.value.arch == "x86_64" ? var.ami_x86 : var.ami)
   instance_type = each.value.instance_type
 
   iam_instance_profile { arn = aws_iam_instance_profile.worker.arn }
@@ -187,6 +201,9 @@ resource "aws_launch_template" "fleet" {
     s3_artifacts_bucket        = var.s3_artifacts_bucket
     aws_region                 = var.aws_region
     firecracker_version        = "v1.16.1"
+    fleet_name                 = each.key
+    extra_environment          = var.extra_environment
+    extra_user_data            = var.extra_user_data
   }))
 
   metadata_options {
@@ -211,6 +228,7 @@ resource "aws_launch_template" "fleet" {
       Name              = "burstgrid-worker-${each.key}"
       "burstgrid:role"  = "runner"
       "burstgrid:fleet" = each.key
+      "burstgrid:arch"  = each.value.arch
     })
   }
 
@@ -220,10 +238,19 @@ resource "aws_launch_template" "fleet" {
       condition     = var.secret_source != "terraform" || var.worker_token != ""
       error_message = "worker_token must be set when secret_source=terraform."
     }
+    precondition {
+      condition     = contains(["arm64", "x86_64"], each.value.arch)
+      error_message = "fleet arch must be \"arm64\" or \"x86_64\"."
+    }
+    precondition {
+      condition     = each.value.ami != null || each.value.arch != "x86_64" || var.ami_x86 != ""
+      error_message = "x86_64 fleets need worker_ami_x86 (or a per-fleet ami)."
+    }
   }
 }
 
 output "worker_role_arn" { value = aws_iam_role.worker.arn }
+output "security_group_id" { value = aws_security_group.worker.id }
 output "launch_template_ids" { value = { for k, lt in aws_launch_template.fleet : k => lt.id } }
 output "spot_queue_url" { value = aws_sqs_queue.spot_interruptions.url }
 output "spot_queue_arn" { value = aws_sqs_queue.spot_interruptions.arn }

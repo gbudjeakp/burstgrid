@@ -8,6 +8,15 @@ scheduler:
   rateLimitWindow: "1 minute"
   maxPackUtilization: 0.7   # lower = spread jobs across more workers; higher = cheaper bin-packing
   maxActiveJobsPerWorker: 8 # caps spot interruption blast radius per host, even if slots remain
+  # Bin-packing (all optional). Placement is 2D best-fit over vCPU + memory; each pass orders jobs
+  # largest-first (aged jobs oldest-first) and starving large jobs can reserve a host to drain.
+  # Size fleets with `pnpm bench:pack --histogram <your job-size mix>` before raising maxWorkers.
+  # packing:
+  #   agingSec: 60            # queue wait after which a job skips size ordering
+  #   reserveAfterSec: 30     # queue wait after which an unplaced large job may reserve a host
+  #   largeJobShare: 0.25     # min share of a host's vCPU or memory to count as "large"
+  #   maxReservedFraction: 0.25
+  #   reservationTtlSec: 600
 
 autoscaler:
   enabled: true             # set to false to disable all EC2 auto-scaling
@@ -39,15 +48,30 @@ autoscaler:
 
     # c6g.metal — 64 vCPU / 128 GiB bare metal; Firecracker requires direct EL2/HYP access
     # Run `npx burstgrid init` after `terraform apply` to refresh launchTemplateId values.
+    #
+    # Optional per-fleet fields (see TierFleet in src/fleet/autoscaler.ts):
+    #   arch: arm64 | x86_64        jobs labelled with the other arch never trigger this fleet
+    #   instanceTypes: [..]         ordered types tried on capacity errors (same vCPU/memory shape)
+    #   instanceVcpus / instanceMemoryMiB   host shape for scale-up math (default 2 GiB per vCPU);
+    #                               set memory explicitly for memory-optimised hosts (e.g. r6g.metal)
+    #   capabilities: [..]          full label set the fleet's workers advertise (stricter than arch)
+    # Example x86 fleet for amd64 / DinD jobs:
+    #   - name: x86-medium
+    #     sizeTag: "burstgrid:size=medium"
+    #     arch: x86_64
+    #     instanceTypes: [c5.metal, c5n.metal]
+    #     instanceVcpus: 96
+    #     instanceMemoryMiB: 196608
+    #     ...
 
     # medium — 2 vCPU / 2 GiB per VM → 32 concurrent VMs per metal instance
     - name: medium
       sizeTag: "burstgrid:size=medium"
       launchTemplateId: lt-REPLACE_ME    # run `npx burstgrid init` to auto-fill
       subnetIds:
-        - subnet-REPLACE_ME              # us-east-1a private (run `npx burstgrid init`)
-        - subnet-REPLACE_ME              # us-east-1b private
-        - subnet-REPLACE_ME              # us-east-1c private
+        - subnet-REPLACE_ME              # AZ a private (run `npx burstgrid init`)
+        - subnet-REPLACE_ME              # AZ b private
+        - subnet-REPLACE_ME              # AZ c private
       maxWorkers: 2
       slotsPerWorker: 32
       scaleUpThreshold: 1
@@ -114,18 +138,18 @@ backends:
   # If set, the queue survives scheduler restarts and workers are tracked in Redis.
   # Env: BURSTGRID_REDIS_URL
   # redis:
-  #   url: redis://your-elasticache.abc123.use1.cache.amazonaws.com:6379
+  #   url: redis://your-elasticache.abc123.cache.amazonaws.com:6379
 
   # SQS — poll a queue for incoming jobs in addition to (or instead of) webhooks.
   # Useful for fan-out architectures where GitHub webhooks land in SQS via Lambda or SNS.
   # Env: BURSTGRID_SQS_QUEUE_URL, BURSTGRID_SQS_REGION
   # sqs:
-  #   queueUrl: https://sqs.us-east-1.amazonaws.com/123456789012/burstgrid-jobs
-  #   region: us-east-1
+  #   queueUrl: https://sqs.<region>.amazonaws.com/123456789012/burstgrid-jobs
+  #   region: <region>
 
   # DynamoDB — append-only job event log (queued, dispatched, completed, failed).
   # Table schema: PK=JOB#<id> (S), SK=<ISO timestamp>#<status> (S)
   # Env: BURSTGRID_DYNAMODB_TABLE, BURSTGRID_DYNAMODB_REGION
   # dynamodb:
   #   tableName: burstgrid-jobs
-  #   region: us-east-1
+  #   region: <region>

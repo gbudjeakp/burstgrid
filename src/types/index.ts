@@ -32,6 +32,8 @@ export interface WorkerRegistration {
   instanceId: string;
   /** Actual EC2 instance ID (i-xxxx); populated by the agent from the EC2 metadata service. */
   ec2InstanceId?: string;
+  /** Autoscaler fleet this worker was launched for (BURSTGRID_FLEET); lets maxWorkers bound the whole fleet. */
+  fleet?: string;
   region: string;
   availabilityZone: string;
   totalSlots: number;

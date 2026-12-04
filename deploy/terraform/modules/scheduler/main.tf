@@ -1,5 +1,8 @@
 variable "vpc_id" { type = string }
-variable "subnet_id" { type = string }
+variable "subnet_id" {
+  type    = string
+  default = "" # single-instance mode only (local emulator)
+}
 variable "ami" { type = string }
 variable "instance_type" { type = string }
 variable "webhook_secret" {
@@ -37,16 +40,33 @@ variable "tags" {
   default = {}
 }
 
-# Self-healing availability: an ALB (stable DNS name) in front of a desired=1 ASG,
-# instead of a single EC2 instance with a directly-associated EIP. Default off —
-# identical behavior to the original single-instance design when left false.
+# ALB + multi-AZ self-healing ASG is the default and the only mode used in AWS. The single-instance
+# path (false) exists for the local Floci emulator, which has no load balancers.
 variable "ha_enabled" {
   type    = bool
-  default = false
+  default = true
 }
 
 # Public subnets (>=2 AZs) for the ALB. Only required/used when ha_enabled = true.
 variable "subnet_ids" {
+  type    = list(string)
+  default = []
+}
+
+# ACM certificate for the ALB. When set (HA mode only), HTTPS is served on 443 and port 80 redirects
+# to it, so the worker token and webhook payloads are encrypted in transit.
+variable "certificate_arn" {
+  type    = string
+  default = ""
+}
+
+# Source ranges allowed to reach the public webhook endpoint (GitHub's hook IPs unless overridden at the root).
+variable "webhook_cidrs" {
+  type = list(string)
+}
+
+# Private subnets (>=2 AZs) for the internal ALB workers use. Only used when ha_enabled = true.
+variable "internal_subnet_ids" {
   type    = list(string)
   default = []
 }
@@ -58,19 +78,20 @@ resource "aws_security_group" "scheduler" {
   vpc_id      = var.vpc_id
   description = "BurstGrid scheduler"
 
-  # Non-HA: webhook + SSE traffic hits the instance directly.
+  # Non-HA: the instance is public, so only GitHub's webhook IPs may reach it. Workers connect over
+  # the VPC (private IP) via a rule added at the root from the worker security group.
   dynamic "ingress" {
     for_each = var.ha_enabled ? [] : [1]
     content {
-      description = "GitHub webhooks + worker SSE long-poll"
+      description = "GitHub webhooks"
       from_port   = 8080
       to_port     = 8080
       protocol    = "tcp"
-      cidr_blocks = ["0.0.0.0/0"]
+      cidr_blocks = var.webhook_cidrs
     }
   }
 
-  # HA: only the ALB may reach the instance; public traffic terminates at the ALB.
+  # HA: only the ALBs may reach the instance.
   dynamic "ingress" {
     for_each = var.ha_enabled ? [1] : []
     content {
@@ -78,7 +99,7 @@ resource "aws_security_group" "scheduler" {
       from_port       = 8080
       to_port         = 8080
       protocol        = "tcp"
-      security_groups = [aws_security_group.alb[0].id]
+      security_groups = [aws_security_group.alb[0].id, aws_security_group.internal_alb[0].id]
     }
   }
 
@@ -98,14 +119,25 @@ resource "aws_security_group" "alb" {
   count       = var.ha_enabled ? 1 : 0
   name_prefix = "burstgrid-scheduler-alb-"
   vpc_id      = var.vpc_id
-  description = "BurstGrid scheduler ALB — public HTTP ingress"
+  description = "BurstGrid scheduler ALB — public webhook ingress"
 
   ingress {
-    description = "GitHub webhooks + worker traffic"
+    description = "GitHub webhooks"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = var.webhook_cidrs
+  }
+
+  dynamic "ingress" {
+    for_each = var.certificate_arn != "" ? [1] : []
+    content {
+      description = "GitHub webhooks (TLS)"
+      from_port   = 443
+      to_port     = 443
+      protocol    = "tcp"
+      cidr_blocks = var.webhook_cidrs
+    }
   }
 
   egress {
@@ -116,6 +148,24 @@ resource "aws_security_group" "alb" {
   }
 
   tags = merge(var.tags, { Name = "burstgrid-scheduler-alb" })
+}
+
+# Internal ALB: the only path workers use. No inbound rules here — the root module allows the worker
+# security group in, so nothing outside the workers can reach the worker API.
+resource "aws_security_group" "internal_alb" {
+  count       = var.ha_enabled ? 1 : 0
+  name_prefix = "burstgrid-scheduler-internal-"
+  vpc_id      = var.vpc_id
+  description = "BurstGrid scheduler internal ALB — workers only"
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = merge(var.tags, { Name = "burstgrid-scheduler-internal-alb" })
 }
 
 # ── IAM role + policies ───────────────────────────────────────────────────────
@@ -229,20 +279,32 @@ resource "aws_eip" "scheduler" {
 }
 
 resource "aws_eip_association" "scheduler" {
-  count         = var.ha_enabled ? 0 : 1
-  instance_id   = aws_instance.scheduler[0].id
-  allocation_id = aws_eip.scheduler[0].id
+  count                = var.ha_enabled ? 0 : 1
+  network_interface_id = aws_network_interface.scheduler[0].id
+  allocation_id        = aws_eip.scheduler[0].id
+}
+
+# Fixed network interface: gives workers a private address that exists before the instance does
+# (the instance's user data needs the worker launch template IDs, which need this address).
+resource "aws_network_interface" "scheduler" {
+  count           = var.ha_enabled ? 0 : 1
+  subnet_id       = var.subnet_id
+  security_groups = [aws_security_group.scheduler.id]
+  tags            = merge(var.tags, { Name = "burstgrid-scheduler" })
 }
 
 # ── EC2 instance (non-HA only) ────────────────────────────────────────────────
 
 resource "aws_instance" "scheduler" {
-  count                  = var.ha_enabled ? 0 : 1
-  ami                    = var.ami
-  instance_type          = var.instance_type
-  subnet_id              = var.subnet_id
-  vpc_security_group_ids = [aws_security_group.scheduler.id]
-  iam_instance_profile   = aws_iam_instance_profile.scheduler.name
+  count                = var.ha_enabled ? 0 : 1
+  ami                  = var.ami
+  instance_type        = var.instance_type
+  iam_instance_profile = aws_iam_instance_profile.scheduler.name
+
+  network_interface {
+    network_interface_id = aws_network_interface.scheduler[0].id
+    device_index         = 0
+  }
 
   # IMDSv2 required
   metadata_options {
@@ -256,8 +318,7 @@ resource "aws_instance" "scheduler" {
   tags = merge(var.tags, { Name = "burstgrid-scheduler", "burstgrid:role" = "scheduler" })
 
   lifecycle {
-    # Replacing the instance and re-associating the EIP is safer than in-place updates
-    create_before_destroy = true
+    # The fixed ENI can only attach to one instance, so a replacement destroys the old one first.
     precondition {
       condition     = var.secret_source != "terraform" || (var.webhook_secret != "" && var.worker_token != "")
       error_message = "webhook_secret and worker_token must be set when secret_source=terraform."
@@ -273,14 +334,28 @@ resource "aws_instance" "scheduler" {
 # instance refresh; this covers failure recovery, not zero-downtime deploys.
 
 resource "aws_lb" "scheduler" {
-  count              = var.ha_enabled ? 1 : 0
-  name_prefix        = "bgsch-"
-  internal           = false
-  load_balancer_type = "application"
-  subnets            = var.subnet_ids
-  security_groups    = [aws_security_group.alb[0].id]
+  count                      = var.ha_enabled ? 1 : 0
+  name_prefix                = "bgsch-"
+  internal                   = false
+  load_balancer_type         = "application"
+  subnets                    = var.subnet_ids
+  security_groups            = [aws_security_group.alb[0].id]
+  drop_invalid_header_fields = true
 
   tags = merge(var.tags, { Name = "burstgrid-scheduler-alb" })
+}
+
+# Workers reach the scheduler here, inside the VPC, so the worker API is never exposed to the internet.
+resource "aws_lb" "internal" {
+  count                      = var.ha_enabled ? 1 : 0
+  name_prefix                = "bgint-"
+  internal                   = true
+  load_balancer_type         = "application"
+  subnets                    = var.internal_subnet_ids
+  security_groups            = [aws_security_group.internal_alb[0].id]
+  drop_invalid_header_fields = true
+
+  tags = merge(var.tags, { Name = "burstgrid-scheduler-internal-alb" })
 }
 
 resource "aws_lb_target_group" "scheduler" {
@@ -290,6 +365,9 @@ resource "aws_lb_target_group" "scheduler" {
   protocol    = "HTTP"
   vpc_id      = var.vpc_id
   target_type = "instance"
+
+  # Keep the old instance in rotation while it drains (readiness fails, so it gets no new webhooks).
+  deregistration_delay = 120
 
   health_check {
     path                = "/health/ready"
@@ -303,9 +381,93 @@ resource "aws_lb_target_group" "scheduler" {
   tags = merge(var.tags, { Name = "burstgrid-scheduler" })
 }
 
+# The public listeners answer only /webhook/github; every other path (including the worker API) is a 404.
 resource "aws_lb_listener" "scheduler" {
   count             = var.ha_enabled ? 1 : 0
   load_balancer_arn = aws_lb.scheduler[0].arn
+  port              = 80
+  protocol          = "HTTP"
+
+  dynamic "default_action" {
+    for_each = var.certificate_arn == "" ? [1] : []
+    content {
+      type = "fixed-response"
+      fixed_response {
+        content_type = "text/plain"
+        message_body = "not found"
+        status_code  = "404"
+      }
+    }
+  }
+
+  dynamic "default_action" {
+    for_each = var.certificate_arn != "" ? [1] : []
+    content {
+      type = "redirect"
+      redirect {
+        port        = "443"
+        protocol    = "HTTPS"
+        status_code = "HTTP_301"
+      }
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "webhook_http" {
+  count        = var.ha_enabled && var.certificate_arn == "" ? 1 : 0
+  listener_arn = aws_lb_listener.scheduler[0].arn
+  priority     = 10
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.scheduler[0].arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/webhook/github"]
+    }
+  }
+}
+
+resource "aws_lb_listener" "scheduler_https" {
+  count             = var.ha_enabled && var.certificate_arn != "" ? 1 : 0
+  load_balancer_arn = aws_lb.scheduler[0].arn
+  port              = 443
+  protocol          = "HTTPS"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+  certificate_arn   = var.certificate_arn
+
+  default_action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "text/plain"
+      message_body = "not found"
+      status_code  = "404"
+    }
+  }
+}
+
+resource "aws_lb_listener_rule" "webhook_https" {
+  count        = var.ha_enabled && var.certificate_arn != "" ? 1 : 0
+  listener_arn = aws_lb_listener.scheduler_https[0].arn
+  priority     = 10
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.scheduler[0].arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/webhook/github"]
+    }
+  }
+}
+
+resource "aws_lb_listener" "internal" {
+  count             = var.ha_enabled ? 1 : 0
+  load_balancer_arn = aws_lb.internal[0].arn
   port              = 80
   protocol          = "HTTP"
 
@@ -358,7 +520,7 @@ resource "aws_autoscaling_group" "scheduler" {
   vpc_zone_identifier = var.subnet_ids
   desired_capacity    = 1
   min_size            = 1
-  max_size            = 1
+  max_size            = 2 # the second slot exists only so a rolling refresh can start the replacement first
   target_group_arns   = [aws_lb_target_group.scheduler[0].arn]
 
   # ELB health check means an ALB-reported unhealthy target gets replaced too,
@@ -369,7 +531,18 @@ resource "aws_autoscaling_group" "scheduler" {
 
   launch_template {
     id      = aws_launch_template.scheduler[0].id
-    version = "$Latest"
+    version = aws_launch_template.scheduler[0].latest_version
+  }
+
+  # Launch the replacement and wait for it to pass the ALB health check before the old instance is
+  # drained, so a new version never leaves the webhook endpoint without a healthy target.
+  instance_refresh {
+    strategy = "Rolling"
+    preferences {
+      min_healthy_percentage = 100
+      max_healthy_percentage = 200
+      instance_warmup        = 180
+    }
   }
 
   tag {
@@ -389,10 +562,20 @@ resource "aws_autoscaling_group" "scheduler" {
 }
 
 output "public_ip" { value = var.ha_enabled ? null : aws_eip.scheduler[0].public_ip }
-output "private_ip" { value = var.ha_enabled ? null : aws_instance.scheduler[0].private_ip }
+output "private_ip" { value = var.ha_enabled ? null : aws_network_interface.scheduler[0].private_ip }
 output "instance_id" { value = var.ha_enabled ? null : aws_instance.scheduler[0].id }
 
 output "scheduler_url" {
-  description = "Base URL workers and the GitHub webhook should use — ALB DNS name in HA mode, EIP otherwise."
-  value       = var.ha_enabled ? "http://${aws_lb.scheduler[0].dns_name}" : "http://${aws_eip.scheduler[0].public_ip}:8080"
+  description = "Public base URL for the GitHub webhook — the public ALB in HA mode (https when a certificate is set), the EIP otherwise."
+  value       = var.ha_enabled ? "${var.certificate_arn != "" ? "https" : "http"}://${aws_lb.scheduler[0].dns_name}" : "http://${aws_eip.scheduler[0].public_ip}:8080"
 }
+
+output "worker_url" {
+  description = "Private base URL workers use: the internal ALB in HA mode, the instance's private IP otherwise."
+  value       = var.ha_enabled ? "http://${aws_lb.internal[0].dns_name}" : "http://${aws_network_interface.scheduler[0].private_ip}:8080"
+}
+
+output "security_group_id" { value = aws_security_group.scheduler.id }
+output "internal_alb_security_group_id" { value = var.ha_enabled ? aws_security_group.internal_alb[0].id : null }
+output "alb_dns_name" { value = var.ha_enabled ? aws_lb.scheduler[0].dns_name : null }
+output "alb_zone_id" { value = var.ha_enabled ? aws_lb.scheduler[0].zone_id : null }

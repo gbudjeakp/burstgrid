@@ -4,7 +4,7 @@ import { ExecutionTier } from '../types/index.js';
 import type { RedisQueueBackend } from '../backends/redis.js';
 import { logEvent } from '../telemetry/index.js';
 
-const TIER_PRIORITY: ExecutionTier[] = [
+export const TIER_PRIORITY: ExecutionTier[] = [
   ExecutionTier.Critical,
   ExecutionTier.Standard,
   ExecutionTier.GpuAI,
@@ -67,10 +67,34 @@ export class JobQueue extends EventEmitter {
     );
   }
 
-  /** Re-add a job that was skipped this drain cycle — appended at the back to avoid head-of-line blocking. */
-  enqueueSkipped(job: Job): void {
+  /**
+   * Takes every queued job (priority order) for a dispatch pass without touching Redis, so jobs
+   * that can't be placed stay durable. Each job must come back via putBack() or commit().
+   */
+  takeAll(): Job[] {
+    const all: Job[] = [];
+    for (const tier of TIER_PRIORITY) {
+      const q = this.queues.get(tier)!;
+      all.push(...q);
+      q.length = 0;
+    }
+    return all;
+  }
+
+  /** Returns a job that couldn't be dispatched this pass. In-memory only — Redis still holds it. */
+  putBack(job: Job): void {
     this.queues.get(job.tier)!.push(job);
-    // No 'job' event — the drain already ran; next timer tick will retry.
+  }
+
+  /** Marks taken jobs as dispatched: drops them from Redis and signals drain if nothing is left. */
+  commit(jobs: Job[]): void {
+    if (jobs.length === 0) return;
+    for (const job of jobs) {
+      void this.redisBackend?.removeById(job.id).catch(err =>
+        logEvent('queue', 'error', 'Redis remove error:', err),
+      );
+    }
+    if (this.depth === 0) this.emit('drain');
   }
 
   /** Iterates all queued jobs across all tiers in priority order (for autoscaler counting). */

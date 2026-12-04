@@ -13,6 +13,8 @@
  *   npx burstgrid setup --ami ami-0abc123456789   # skip detection, use this AMI
  *   npx burstgrid setup --secret-source terraform # legacy: write secrets to tfvars
  *   npx burstgrid setup --force             # overwrite existing terraform.tfvars
+ *   npx burstgrid setup --domain burstgrid.example.com --zone-id Z0123456789  # HTTPS webhook (ALB + ACM)
+ *   npx burstgrid setup --allow-http         # trial only: plain-HTTP webhook, no domain needed
  */
 
 import { spawnSync } from 'node:child_process';
@@ -20,6 +22,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import readline from 'node:readline/promises';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -32,8 +35,19 @@ function opt(name: string): string | undefined {
 }
 
 const force  = flag('force');
-const region = opt('region') ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION;
+let region: string | undefined = opt('region') ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION;
 const amiOverride = opt('ami');
+const domain = opt('domain');
+const zoneId = opt('zone-id');
+if (!!domain !== !!zoneId) bail('--domain and --zone-id must be given together.');
+const allowHttp = flag('allow-http');
+if (!domain && !allowHttp) {
+  bail(
+    'The GitHub webhook endpoint must use HTTPS.',
+    '  Pass --domain <name> --zone-id <Route53 zone ID> (a certificate and DNS record are created for you),',
+    '  or --allow-http for a trial with a plain-HTTP webhook.',
+  );
+}
 const secretSource = opt('secret-source') ?? 'ssm';
 if (secretSource !== 'ssm' && secretSource !== 'terraform') {
   bail('--secret-source must be either "ssm" or "terraform".');
@@ -42,7 +56,8 @@ if (secretSource !== 'ssm' && secretSource !== 'terraform') {
 // ── AWS CLI helper ────────────────────────────────────────────────────────────
 
 function awsCli(cliArgs: string[], failHint: string): string {
-  const all = region ? [...cliArgs, '--region', region] : cliArgs;
+  // Account and region-list lookups run before a region is chosen; us-east-1 always answers them.
+  const all = [...cliArgs, '--region', region ?? 'us-east-1'];
   const result = spawnSync('aws', all, { encoding: 'utf-8' });
 
   if (result.error) {
@@ -105,7 +120,38 @@ try {
 }
 
 const accountId      = identity!.Account;
-const resolvedRegion = region ?? 'us-east-1';
+
+// Ask for a region unless --region / AWS_REGION supplied one. Lists the regions enabled for this account.
+async function chooseRegion(): Promise<string> {
+  if (!process.stdin.isTTY) {
+    bail('No region given.', '  Pass --region <name> (for example us-west-2) or set AWS_REGION.');
+  }
+  const names = awsCli(
+    ['ec2', 'describe-regions', '--query', 'Regions[].RegionName', '--output', 'text'],
+    'Could not list AWS regions.',
+  ).split(/\s+/).filter(Boolean).sort();
+  const configured = spawnSync('aws', ['configure', 'get', 'region'], { encoding: 'utf-8' }).stdout?.trim() || undefined;
+
+  console.log('\nWhich AWS region should BurstGrid run in?\n');
+  names.forEach((n, i) => console.log(`  ${String(i + 1).padStart(2)}) ${n}${n === configured ? '   (your aws configure default)' : ''}`));
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  for (;;) {
+    let answer: string;
+    try {
+      answer = (await rl.question(`\nNumber or region name${configured ? ` [${configured}]` : ''}: `)).trim();
+    } catch {
+      rl.close();
+      bail('No region selected.', '  Pass --region <name> to skip the prompt.');
+    }
+    const pick = answer === '' && configured ? configured : names.includes(answer) ? answer : names[Number(answer) - 1];
+    if (pick) { rl.close(); return pick; }
+    console.log(`  "${answer}" is not in the list.`);
+  }
+}
+
+region ??= await chooseRegion();
+const resolvedRegion = region;
 ok('Account', `${accountId} (${resolvedRegion})`);
 
 // 2. Default VPC
@@ -141,6 +187,24 @@ if (!rawSubnet || rawSubnet === 'None') {
 }
 const subnetId = rawSubnet;
 ok('Public subnet', subnetId);
+
+// The scheduler always runs behind an ALB with an ASG spanning two availability zones.
+const subnetRows = awsCli(
+  ['ec2', 'describe-subnets',
+    '--filters', `Name=vpc-id,Values=${vpcId}`, 'Name=map-public-ip-on-launch,Values=true',
+    '--query', 'Subnets[].[SubnetId,AvailabilityZone]', '--output', 'text'],
+  `Could not list public subnets in ${vpcId}.`,
+).split('\n').map(l => l.split(/\s+/));
+const subnetByAz = new Map<string, string>();
+for (const [id, az] of subnetRows) if (id && az && !subnetByAz.has(az)) subnetByAz.set(az, id);
+const haSubnetIds = [...subnetByAz.values()].slice(0, 2);
+if (haSubnetIds.length < 2) {
+  bail(
+    `The scheduler needs public subnets in at least two AZs of ${vpcId}; found ${haSubnetIds.length}.`,
+    `  Fix: aws ec2 create-default-subnet --availability-zone ${resolvedRegion}b`,
+  );
+}
+ok('Scheduler subnets', haSubnetIds.join(', '));
 
 // 4. Latest Ubuntu 24.04 ARM64 AMI (Canonical owner ID 099720109477)
 let amiId: string;
@@ -223,12 +287,16 @@ if (!fs.existsSync(tfDir)) fs.mkdirSync(tfDir, { recursive: true });
 fs.writeFileSync(out, [
   `aws_region          = "${resolvedRegion}"`,
   `vpc_id              = "${vpcId}"`,
-  `scheduler_subnet_id = "${subnetId}"`,
   `nat_subnet_id       = "${subnetId}"`,
   `scheduler_ami       = "${amiId}"`,
   `worker_ami          = "${amiId}"`,
   ...(x86AmiId ? [`worker_ami_x86     = "${x86AmiId}"  # x86_64 fleet AMI`] : []),
   `s3_artifacts_bucket = "${bucket}"`,
+  `scheduler_subnet_ids = [${haSubnetIds.map(s => `"${s}"`).join(', ')}]`,
+  ...(domain ? [
+    `scheduler_domain_name = "${domain}"`,
+    `route53_zone_id = "${zoneId}"`,
+  ] : [`scheduler_allow_http = true  # trial only: webhook is plain HTTP`]),
   ...(secretSource === 'terraform' ? [
     `secret_source      = "terraform"`,
     `webhook_secret     = "${webhookSecret}"`,

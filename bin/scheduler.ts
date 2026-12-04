@@ -8,6 +8,7 @@ import { AppClient, AppClientRegistry } from '../src/github/runner.js';
 import { registerWebhookRoute } from '../src/github/webhook.js';
 import { Autoscaler, type TierFleet } from '../src/fleet/autoscaler.js';
 import { loadConfig } from '../src/config/index.js';
+import { insecureDevMode, secretProblems } from '../src/config/security.js';
 import { initTelemetry, registerSchedulerObservers, recordSchedulerStart, logEvent } from '../src/telemetry/index.js';
 import { createBackends } from '../src/backends/index.js';
 import { JobMetaCache } from '../src/scheduler/job-meta-cache.js';
@@ -47,6 +48,17 @@ if (cfg.backends?.sqs?.region)    process.env.BURSTGRID_SQS_REGION          ??= 
 if (cfg.backends?.dynamodb?.tableName) process.env.BURSTGRID_DYNAMODB_TABLE ??= cfg.backends.dynamodb.tableName;
 if (cfg.backends?.dynamodb?.region)    process.env.BURSTGRID_DYNAMODB_REGION??= cfg.backends.dynamodb.region;
 
+const secretIssues = secretProblems();
+if (secretIssues.length > 0) {
+  if (insecureDevMode()) {
+    logEvent('scheduler', 'warn', `INSECURE DEV MODE: ${secretIssues.join(' ')} Webhooks are unsigned and workers unauthenticated.`);
+  } else {
+    console.error(`[scheduler] refusing to start:\n${secretIssues.map(p => `  - ${p}`).join('\n')}\n` +
+      'Run `npx burstgrid setup` (generates both secrets), or export them. For local development only: BURSTGRID_INSECURE_DEV=true.');
+    process.exit(1);
+  }
+}
+
 const maxQueueDepth = Number(BURSTGRID_MAX_QUEUE_DEPTH ?? cfg.scheduler?.maxQueueDepth ?? 500);
 
 const queue = new JobQueue();
@@ -58,8 +70,14 @@ const pool  = new WorkerPool((lostJobs) => {
 }, {
   maxPackUtilization: cfg.scheduler?.maxPackUtilization,
   maxActiveJobsPerWorker: cfg.scheduler?.maxActiveJobsPerWorker,
+  largeJobShare: cfg.scheduler?.packing?.largeJobShare,
+  maxReservedFraction: cfg.scheduler?.packing?.maxReservedFraction,
+  reservationTtlMs: cfg.scheduler?.packing?.reservationTtlSec && cfg.scheduler.packing.reservationTtlSec * 1_000,
 });
-const router = new Router(queue, pool);
+const router = new Router(queue, pool, {
+  agingMs: cfg.scheduler?.packing?.agingSec && cfg.scheduler.packing.agingSec * 1_000,
+  reserveAfterMs: cfg.scheduler?.packing?.reserveAfterSec && cfg.scheduler.packing.reserveAfterSec * 1_000,
+});
 const metaCache = new JobMetaCache();
 let draining = false;
 
@@ -165,6 +183,14 @@ const fleets: TierFleet[] = BURSTGRID_FLEETS
   ?? (BURSTGRID_LAUNCH_TEMPLATE_ID
     ? [{ name: 'default', sizeTag: '', launchTemplateId: BURSTGRID_LAUNCH_TEMPLATE_ID, subnetIds: BURSTGRID_SUBNET_IDS.split(',').filter(Boolean), maxWorkers: 50, slotsPerWorker: 8, scaleUpThreshold: 4 }]
     : []);
+
+const maxWorkersOverride = Number(process.env.BURSTGRID_MAX_WORKERS);
+if (Number.isInteger(maxWorkersOverride) && maxWorkersOverride > 0) {
+  for (const f of fleets) f.maxWorkers = maxWorkersOverride;
+}
+for (const f of fleets.filter(f => f.maxWorkers === undefined)) {
+  logEvent('scheduler', 'info', `fleet "${f.name}": no maxWorkers set — ceiling is automatic (demand + learned account quota)`);
+}
 
 const autoscalerEnabled = cfg.autoscaler?.enabled !== false;
 const autoscaler = new Autoscaler(

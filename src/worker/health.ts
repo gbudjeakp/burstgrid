@@ -1,6 +1,6 @@
 import http from 'node:http';
 
-export function startWorkerHealthServer(port: number, isReady: () => boolean): http.Server {
+export function startWorkerHealthServer(port: number, isReady: () => boolean, host = '127.0.0.1'): http.Server {
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/health/live') {
@@ -12,6 +12,6 @@ export function startWorkerHealthServer(port: number, isReady: () => boolean): h
       res.writeHead(404).end();
     }
   });
-  server.listen(port);
+  server.listen(port, host);
   return server;
 }

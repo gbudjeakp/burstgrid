@@ -25,3 +25,10 @@ export function bucketFromTfvars(tfvarsDir: string): string | undefined {
   const match = fs.readFileSync(tfvars, 'utf-8').match(/s3_artifacts_bucket\s*=\s*"([^"]+)"/);
   return match?.[1];
 }
+
+/** Read aws_region from a terraform.tfvars file, if it exists. */
+export function regionFromTfvars(tfvarsDir: string): string | undefined {
+  const tfvars = path.join(tfvarsDir, 'terraform.tfvars');
+  if (!fs.existsSync(tfvars)) return undefined;
+  return fs.readFileSync(tfvars, 'utf-8').match(/^\s*aws_region\s*=\s*"([^"]+)"/m)?.[1];
+}

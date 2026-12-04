@@ -12,6 +12,8 @@ export default defineConfig({
     'bake-ami': 'bin/bake-ami.ts',
     doctor: 'bin/doctor.ts',
     deploy: 'bin/deploy.ts',
+    up: 'bin/up.ts',
+    env: 'bin/env.ts',
   },
   format: ['esm'],
   platform: 'node',

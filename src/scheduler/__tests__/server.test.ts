@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import Fastify from 'fastify';
 import { ExecutionTier } from '../../types/index.js';
 import { JobQueue } from '../queue.js';
@@ -18,15 +18,44 @@ const REG_BODY = JSON.stringify({
 });
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
-// ─── No token configured (dev mode) ──────────────────────────────────────────
+// ─── No token configured ─────────────────────────────────────────────────────
 
-describe('worker auth — no token (dev mode)', () => {
-  it('allows register without any Authorization header', async () => {
+afterEach(() => vi.unstubAllEnvs());
+
+describe('worker auth — no token configured', () => {
+  it('fails closed: rejects register when no token is set', async () => {
+    const res = await buildApp('').inject({
+      method: 'POST', url: '/v1/workers/register',
+      headers: JSON_HEADERS, body: REG_BODY,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('allows register without Authorization only with BURSTGRID_INSECURE_DEV=true', async () => {
+    vi.stubEnv('BURSTGRID_INSECURE_DEV', 'true');
     const res = await buildApp('').inject({
       method: 'POST', url: '/v1/workers/register',
       headers: JSON_HEADERS, body: REG_BODY,
     });
     expect(res.statusCode).toBe(200);
+  });
+
+  it('ignores BURSTGRID_INSECURE_DEV in production', async () => {
+    vi.stubEnv('BURSTGRID_INSECURE_DEV', 'true');
+    vi.stubEnv('NODE_ENV', 'production');
+    const res = await buildApp('').inject({
+      method: 'POST', url: '/v1/workers/register',
+      headers: JSON_HEADERS, body: REG_BODY,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('does not register the job-injection route by default', async () => {
+    const res = await buildApp('').inject({
+      method: 'POST', url: '/v1/jobs/inject',
+      headers: JSON_HEADERS, body: JSON.stringify({ owner: 'o', repo: 'r' }),
+    });
+    expect(res.statusCode).toBe(404);
   });
 });
 
@@ -83,11 +112,67 @@ describe('worker auth — token enforced', () => {
     const res = await buildApp(TOKEN).inject({ method: 'GET', url: '/health' });
     expect(res.statusCode).toBe(200);
   });
+
+  it('returns 401, not 500, for a non-ASCII bearer token', async () => {
+    const res = await buildApp(TOKEN).inject({
+      method: 'POST', url: '/v1/workers/register',
+      headers: { ...JSON_HEADERS, Authorization: 'Bearer t\u00f6ken-\u2603' },
+      body: REG_BODY,
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('protects /v1/status', async () => {
+    expect((await buildApp(TOKEN).inject({ method: 'GET', url: '/v1/status' })).statusCode).toBe(401);
+    const ok = await buildApp(TOKEN).inject({ method: 'GET', url: '/v1/status', headers: { Authorization: `Bearer ${TOKEN}` } });
+    expect(ok.statusCode).toBe(200);
+  });
+});
+
+describe('input validation', () => {
+  const TOKEN = 'correct-token-abc123';
+  const auth = { ...JSON_HEADERS, Authorization: `Bearer ${TOKEN}` };
+  const reg = (over: Record<string, unknown>) => JSON.stringify({ ...JSON.parse(REG_BODY), ...over });
+
+  it.each([
+    ['unsafe worker id', { workerId: '../../etc/passwd' }],
+    ['zero slots', { totalSlots: 0 }],
+    ['absurd vCPUs', { totalVcpus: 1_000_000 }],
+    ['non-array capabilities', { capabilities: 'linux' }],
+  ])('rejects registration with %s', async (_name, over) => {
+    const res = await buildApp(TOKEN).inject({ method: 'POST', url: '/v1/workers/register', headers: auth, body: reg(over) });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('stores the fleet name from registration', async () => {
+    const pool = new WorkerPool();
+    const app = Fastify({ logger: false });
+    registerSchedulerRoutes(app, pool, new JobQueue(), TOKEN);
+    await app.inject({ method: 'POST', url: '/v1/workers/register', headers: auth, body: reg({ fleet: 'metal' }) });
+    expect(pool.fleetWorkerCount('metal')).toBe(1);
+  });
+
+  it('rejects unknown job statuses', async () => {
+    const res = await buildApp(TOKEN).inject({
+      method: 'POST', url: '/v1/jobs/j-1/status', headers: auth,
+      body: JSON.stringify({ status: 'exploded', workerId: 'w-1' }),
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('clamps negative free-resource heartbeats instead of rejecting them', async () => {
+    const res = await buildApp(TOKEN).inject({
+      method: 'POST', url: '/v1/workers/w-1/heartbeat', headers: auth,
+      body: JSON.stringify({ freeSlots: -1, usedSlots: 4, freeVcpus: -2, freeMemoryMiB: -1 }),
+    });
+    expect(res.statusCode).toBe(200);
+  });
 });
 
 // ─── Spot evict ─────────────────────────────────────────────────────────────
 
 describe('POST /v1/workers/:id/evict', () => {
+  beforeEach(() => vi.stubEnv('BURSTGRID_INSECURE_DEV', 'true'));
   it('requeues inflight jobs and unregisters the worker', async () => {
     const pool = new WorkerPool();
     const queue = new JobQueue();

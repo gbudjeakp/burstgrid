@@ -18,6 +18,7 @@
     "dev:init": "tsx bin/init.ts",
     "dev:aws": "tsx scripts/dev-aws.ts",
     "dev:aws:down": "docker compose -f docker-compose.dev.yml down floci",
+    "bench:pack": "tsx scripts/pack-sim.ts",
     "lint": "oxlint src/ bin/",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

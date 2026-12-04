@@ -7,6 +7,7 @@ import type { Job } from '../types/index.js';
 import { openJobSpan } from '../telemetry/index.js';
 import { markProvisioned, unmarkProvisioned, probeRun } from './probe.js';
 import type { Reconciler } from '../scheduler/reconciler.js';
+import { insecureDevMode } from '../config/security.js';
 
 // Augment Fastify's request type for the rawBody plugin
 declare module 'fastify' {
@@ -43,6 +44,10 @@ export function registerWebhookRoute(
 
     const payload = req.body;
     if (payload.action !== 'queued') return reply.status(200).send();
+
+    if (!Array.isArray(payload.workflow_job?.labels) || !payload.repository?.owner?.login) {
+      return reply.status(400).send({ error: 'malformed payload' });
+    }
 
     if (isDraining()) {
       return reply.status(503).send({ error: 'scheduler draining, retry later' });
@@ -101,7 +106,7 @@ export function registerWebhookRoute(
 }
 
 export function verifySignature(secret: string, sigHeader: string | undefined, body: Buffer): boolean {
-  if (!secret) return true; // dev mode: no secret configured
+  if (!secret) return insecureDevMode(); // fail closed unless BURSTGRID_INSECURE_DEV=true
   if (!sigHeader?.startsWith('sha256=')) return false;
   const expected = crypto.createHmac('sha256', secret).update(body).digest('hex');
   const actual = sigHeader.slice('sha256='.length);

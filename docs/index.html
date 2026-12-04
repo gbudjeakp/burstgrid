@@ -1018,9 +1018,10 @@ Next steps:
     </div>
     <div class="feat-cell" id="config-scheduler-ha">
       <h3>Scheduler availability (HA)</h3>
-      <p>Default is a single EC2 instance with a directly-associated EIP &mdash; if it dies, webhooks fail until someone re-associates the EIP. Set <code>scheduler_ha_enabled = true</code> to put an ALB (stable DNS name) in front of a self-healing ASG (<code>desired=1</code>) instead. The ASG relaunches the scheduler automatically on an EC2 status-check or ALB <code>/health/ready</code> failure &mdash; no manual <code>terraform apply</code> or EIP reassociation. Covers failure recovery, not zero-downtime rolling deploys.</p>
-      <div class="snippet" style="margin-top:14px;"><div class="snippet-body"><span class="s-key">scheduler_ha_enabled</span> = <span class="s-str">true</span>
-<span class="s-key">scheduler_subnet_ids</span>  = [<span class="s-str">"subnet-aaaa"</span>, <span class="s-str">"subnet-bbbb"</span>] <span class="s-cm"># 2+ AZs, required by ALB</span></div></div>
+      <p>The scheduler always runs behind a public ALB (webhook path only, GitHub IPs only, HTTPS) and a self-healing Auto Scaling group spanning two or more AZs. Workers reach it privately through an internal ALB. A new version is rolled out by launching the replacement, waiting for it to pass the ALB health check, then draining the old instance (readiness fails so it receives no new webhooks, and it finishes in-flight work for up to 5 minutes). Scheduler state is in memory unless Redis is configured, so jobs queued but not yet dispatched at the moment of replacement rely on GitHub re-delivering the webhook or the reconciler; running jobs are unaffected.</p>
+      <div class="snippet" style="margin-top:14px;"><div class="snippet-body"><span class="s-key">scheduler_subnet_ids</span>   = [<span class="s-str">"subnet-aaaa"</span>, <span class="s-str">"subnet-bbbb"</span>] <span class="s-cm"># public, 2+ AZs (required)</span>
+<span class="s-key">scheduler_domain_name</span>  = <span class="s-str">"hooks.example.com"</span>        <span class="s-cm"># certificate + DNS created for you</span>
+<span class="s-key">route53_zone_id</span>        = <span class="s-str">"Z0123456789"</span></div></div>
     </div>
   </div>
 

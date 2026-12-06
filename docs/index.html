@@ -1,1398 +1,555 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BurstGrid &mdash; GitHub Actions on Firecracker microVMs</title>
-  <meta name="description" content="Open-source self-hosted runner platform for GitHub Actions. Every job boots into a dedicated Firecracker microVM in under 200ms, separate kernel, separate Docker daemon, destroyed on exit. Runs on your own EC2 bare-metal fleet." />
-  <style>
-    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="light dark" />
+<title>BurstGrid documentation</title>
+<meta name="description" content="Self-hosted GitHub Actions runners on Firecracker microVMs. Each job gets its own kernel on EC2 bare metal you control." />
+<style>
+  :root {
+    --bg: #ffffff;
+    --bg-soft: #f6f8fa;
+    --text: #1f2328;
+    --muted: #59636e;
+    --border: #d1d9e0;
+    --accent: #0969da;
+    --accent-soft: #ddf4ff;
+    --code-bg: #f6f8fa;
+    --note: #9a6700;
+    --sidebar-w: 268px;
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
     :root {
-      --bg:       #09090b;
-      --surface:  #111115;
-      --border:   #1f1f24;
-      --border-2: #2a2a32;
-      --text:     #ededef;
-      --sub:      #a1a1aa;
-      --dim:      #52525b;
-      --accent:   #f97316;
-      --accent-lo:#1c0f05;
-      --mono:     "SF Mono", ui-monospace, "Cascadia Code", "Fira Code", Consolas, monospace;
-      --ok:       #4ade80;
-      --warn:     #fbbf24;
+      --bg: #0d1117;
+      --bg-soft: #151b23;
+      --text: #e6edf3;
+      --muted: #9198a1;
+      --border: #30363d;
+      --accent: #4493f8;
+      --accent-soft: #11263f;
+      --code-bg: #151b23;
+      --note: #d29922;
     }
+  }
 
-    html { scroll-behavior: smooth; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.6;
-      font-size: 15px;
-      -webkit-font-smoothing: antialiased;
-    }
-    a { color: inherit; text-decoration: none; }
-    hr.rule { border: none; border-top: 1px solid var(--border); margin: 0; }
+  *, *::before, *::after { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 72px; -webkit-text-size-adjust: 100%; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.65 var(--font); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
 
-    /* WIP */
-    .wip-bar {
-      background: var(--accent-lo);
-      border-bottom: 1px solid #2e1608;
-      padding: 9px 20px;
-      text-align: center;
-      font-size: 12.5px;
-      color: #a1a1aa;
-    }
-    .wip-bar strong { color: var(--accent); font-weight: 600; }
+  .skip { position: absolute; left: -999px; top: 8px; background: var(--bg); padding: 8px 12px; border: 1px solid var(--border); z-index: 300; }
+  .skip:focus { left: 8px; }
 
-    /* Nav */
-    .nav-wrap { border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 100; background: var(--bg); }
-    nav {
-      display: grid; grid-template-columns: 240px 1fr;
-      height: 56px; align-items: center;
-    }
-    .logo {
-      font-size: 15px; font-weight: 600; letter-spacing: -0.01em;
-      display: flex; align-items: center; gap: 9px; color: var(--text);
-      padding: 0 20px 0 16px;
-    }
-    .logo-icon {
-      width: 26px; height: 26px; background: var(--accent); border-radius: 6px;
-      display: flex; align-items: center; justify-content: center; flex-shrink: 0;
-      font-size: 14px; line-height: 1;
-    }
-    .nav-right { display: flex; align-items: center; gap: 24px; justify-content: flex-end; padding: 0 28px; }
-    .nav-link { font-size: 13.5px; color: #a1a1aa; transition: color 0.12s; }
-    .nav-link:hover { color: var(--text); }
-    .gh-btn {
-      display: inline-flex; align-items: center; gap: 7px;
-      padding: 6px 14px; font-size: 13px; font-weight: 500;
-      background: var(--surface); border: 1px solid var(--border-2);
-      border-radius: 7px; color: var(--text); transition: border-color 0.12s;
-    }
-    .gh-btn:hover { border-color: #52525b; }
+  /* Top bar */
+  .topbar {
+    position: sticky; top: 0; z-index: 100; height: 56px;
+    display: flex; align-items: center; gap: 12px; padding: 0 16px;
+    background: var(--bg); border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 650; font-size: 17px; color: var(--text); letter-spacing: -0.01em; }
+  .brand:hover { text-decoration: none; }
+  .topbar .spacer { flex: 1; }
+  .topbar a.ext { color: var(--muted); font-size: 14px; }
+  .topbar a.ext:hover { color: var(--text); text-decoration: none; }
+  .menu-btn {
+    display: none; align-items: center; justify-content: center;
+    width: 40px; height: 40px; margin-left: -8px;
+    background: none; border: 0; color: var(--text); cursor: pointer; border-radius: 6px;
+  }
+  .menu-btn:hover { background: var(--bg-soft); }
 
-    /* Layout */
-    .section { max-width: 1080px; margin: 0 auto; padding: 72px 28px; }
-    .section-border { border-top: 1px solid var(--border); }
-    .label {
-      font-size: 11px; font-weight: 700; text-transform: uppercase;
-      letter-spacing: 0.12em; color: var(--accent); margin-bottom: 10px;
-    }
-    h2 { font-size: clamp(20px, 3vw, 28px); font-weight: 700; letter-spacing: -0.02em; margin-bottom: 6px; }
-    .section-desc { color: #a1a1aa; font-size: 15px; margin-bottom: 48px; max-width: 520px; line-height: 1.65; }
+  /* Layout */
+  .layout { display: flex; max-width: 1180px; margin: 0 auto; }
+  .sidebar {
+    position: sticky; top: 56px; align-self: flex-start;
+    width: var(--sidebar-w); flex: none; height: calc(100vh - 56px); overflow-y: auto;
+    padding: 24px 16px 40px 16px; border-right: 1px solid var(--border);
+  }
+  .sidebar h4 { margin: 22px 0 6px; padding: 0 10px; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.02em; }
+  .sidebar h4:first-child { margin-top: 0; }
+  .sidebar a { display: block; padding: 5px 10px; font-size: 14.5px; color: var(--text); border-radius: 6px; line-height: 1.4; }
+  .sidebar a:hover { background: var(--bg-soft); text-decoration: none; }
+  .sidebar a.active { background: var(--accent-soft); color: var(--accent); font-weight: 550; }
+  .overlay { display: none; }
 
-    /* Hero */
-    .hero-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 64px; align-items: center; }
-    .wip-pill {
-      display: inline-flex; align-items: center; gap: 7px;
-      font-size: 11.5px; font-weight: 600; text-transform: uppercase;
-      letter-spacing: 0.09em; color: var(--accent); margin-bottom: 22px;
-    }
-    .wip-pill::before {
-      content: ""; width: 6px; height: 6px; border-radius: 50%;
-      background: var(--accent); animation: blink 2.2s ease-in-out infinite; flex-shrink: 0;
-    }
-    @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.2; } }
-    h1 { font-size: clamp(30px, 4vw, 44px); font-weight: 700; line-height: 1.1; letter-spacing: -0.03em; margin-bottom: 20px; }
-    h1 em { font-style: normal; color: var(--accent); }
-    .hero-sub { font-size: 15.5px; color: #a1a1aa; line-height: 1.7; margin-bottom: 32px; }
-    .hero-actions { display: flex; gap: 10px; flex-wrap: wrap; }
-    .btn { display: inline-flex; align-items: center; gap: 7px; padding: 9px 18px; font-size: 13.5px; font-weight: 500; border-radius: 8px; transition: opacity 0.12s, border-color 0.12s, color 0.12s; }
-    .btn-accent { background: var(--accent); color: #09090b; }
-    .btn-accent:hover { opacity: 0.88; }
-    .btn-ghost { background: transparent; border: 1px solid var(--border-2); color: #a1a1aa; }
-    .btn-ghost:hover { border-color: #52525b; color: var(--text); }
+  main { flex: 1; min-width: 0; padding: 40px 40px 96px; }
+  article { max-width: 760px; }
 
-    /* Terminal */
-    .terminal { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-    .terminal-bar { padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; }
-    .dot { width: 10px; height: 10px; border-radius: 50%; }
-    .terminal-body { padding: 18px 20px; font-family: var(--mono); font-size: 12.5px; line-height: 1.85; color: #a1a1aa; }
-    .t-p  { color: #52525b; user-select: none; }
-    .t-cmd{ color: var(--text); }
-    .t-ok { color: #22c55e; }
-    .t-inf{ color: var(--accent); }
-    .t-cm { color: #52525b; }
+  /* Type */
+  h1 { font-size: 2rem; line-height: 1.2; letter-spacing: -0.02em; margin: 0 0 12px; }
+  h2 { font-size: 1.5rem; line-height: 1.3; letter-spacing: -0.015em; margin: 56px 0 12px; padding-top: 28px; border-top: 1px solid var(--border); }
+  h2:first-of-type { border-top: 0; padding-top: 0; margin-top: 40px; }
+  h3 { font-size: 1.1rem; margin: 32px 0 8px; }
+  p, ul, ol { margin: 0 0 16px; }
+  ul, ol { padding-left: 1.3em; }
+  li { margin: 4px 0; }
+  .lede { font-size: 1.1rem; color: var(--muted); margin-bottom: 20px; }
+  h2 .anchor, h3 .anchor { margin-left: 8px; color: var(--muted); font-weight: 400; opacity: 0; text-decoration: none; }
+  h2:hover .anchor, h3:hover .anchor, .anchor:focus { opacity: 1; }
 
-    /* Architecture diagram */
-    .arch-diagram { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-    .arch-title { padding: 16px 20px 0; font-family: var(--mono); font-size: 10px; color: var(--dim); font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; }
-    .arch-flow { display: flex; align-items: center; padding: 24px 20px; gap: 0; overflow-x: auto; }
-    .arch-node { display: flex; flex-direction: column; align-items: center; gap: 8px; flex-shrink: 0; width: 108px; }
-    .arch-icon-ring { width: 50px; height: 50px; border-radius: 14px; display: flex; align-items: center; justify-content: center; border: 1px solid; }
-    .arch-node-name { font-size: 11.5px; font-weight: 600; color: var(--text); text-align: center; line-height: 1.35; }
-    .arch-node-sub { font-size: 10px; color: var(--dim); font-family: var(--mono); text-align: center; line-height: 1.5; }
-    .arch-conn { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 0 4px; min-width: 64px; }
-    .arch-conn-lbl { font-size: 9px; font-family: var(--mono); white-space: nowrap; line-height: 1.3; color: var(--sub); }
-    .arch-conn-dim { font-size: 9px; font-family: var(--mono); white-space: nowrap; line-height: 1.3; color: var(--dim); }
-    .arch-conn-line { width: 100%; display: block; overflow: visible; }
-    .arch-stats { border-top: 1px solid var(--border); padding: 13px 20px; display: flex; }
-    .arch-stat { flex: 1; text-align: center; }
-    .arch-stat-n { font-size: 15px; font-weight: 700; color: var(--accent); font-family: var(--mono); display: block; }
-    .arch-stat-d { font-size: 10px; color: var(--dim); font-family: var(--mono); }
+  code { font-family: var(--mono); font-size: 0.875em; background: var(--code-bg); border: 1px solid var(--border); padding: 0.1em 0.35em; border-radius: 5px; }
+  pre { position: relative; margin: 0 0 20px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  pre code { display: block; padding: 14px 16px; overflow-x: auto; border: 0; background: none; font-size: 13.5px; line-height: 1.6; white-space: pre; }
+  .copy {
+    position: absolute; top: 8px; right: 8px; padding: 3px 9px; font: 12px var(--font);
+    color: var(--muted); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; cursor: pointer;
+  }
+  .copy:hover { color: var(--text); }
+  .file { display: block; padding: 6px 16px; font: 12px var(--mono); color: var(--muted); border-bottom: 1px solid var(--border); }
 
-    /* Flow */
-    .flow { display: flex; flex-direction: column; }
-    .flow-step { display: grid; grid-template-columns: 48px 1fr; }
-    .flow-left { display: flex; flex-direction: column; align-items: center; }
-    .flow-num {
-      width: 32px; height: 32px; border-radius: 50%;
-      background: var(--surface); border: 1px solid var(--border-2);
-      display: flex; align-items: center; justify-content: center;
-      font-family: var(--mono); font-size: 12px; font-weight: 600;
-      color: #a1a1aa; flex-shrink: 0; position: relative; z-index: 1;
-    }
-    .flow-num.on { background: var(--accent-lo); border-color: var(--accent); color: var(--accent); }
-    .flow-line { width: 1px; flex: 1; background: var(--border); margin: 4px 0; min-height: 20px; }
-    .flow-step:last-child .flow-line { display: none; }
-    .flow-right { padding: 4px 0 40px 24px; min-width: 0; }
-    .flow-step:last-child .flow-right { padding-bottom: 0; }
-    .flow-title { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
-    .flow-body { font-size: 13.5px; color: #a1a1aa; line-height: 1.65; margin-bottom: 14px; }
-    .flow-body code, .flow-body strong { color: var(--text); }
-    .flow-body code { font-family: var(--mono); font-size: 11.5px; background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; }
-    .snippet { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; max-width: 100%; }
-    .snippet-tab { padding: 7px 14px; font-family: var(--mono); font-size: 11px; color: #52525b; border-bottom: 1px solid var(--border); }
-    .snippet-body { padding: 14px 18px; font-family: var(--mono); font-size: 12px; line-height: 1.85; color: #a1a1aa; overflow-x: auto; white-space: pre; }
-    .s-key{ color: #94a3b8; }
-    .s-str{ color: #86efac; }
-    .s-num{ color: #c4b5fd; }
-    .s-cm { color: #52525b; }
-    .s-hl { color: var(--text); }
+  .note { margin: 0 0 20px; padding: 12px 16px; border-left: 3px solid var(--accent); background: var(--bg-soft); border-radius: 0 6px 6px 0; }
+  .note.warn { border-left-color: var(--note); }
+  .note p:last-child { margin: 0; }
 
-    /* GitHub App */
-    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 22px 24px; }
-    .card h3 { font-size: 13.5px; font-weight: 600; margin-bottom: 14px; }
-    .perm-list { list-style: none; display: flex; flex-direction: column; gap: 10px; }
-    .perm-list li { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; color: #a1a1aa; line-height: 1.5; }
-    .pb { font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 4px; flex-shrink: 0; margin-top: 1px; }
-    .pb-rw { background: #1a1005; color: #fb923c; border: 1px solid #2e1c08; }
-    .pb-ro { background: #0a1520; color: #60a5fa; border: 1px solid #0f2340; }
-    .pb-wh { background: #0d1a0f; color: #4ade80; border: 1px solid #1e2e12; }
-    .perm-list li strong { color: var(--text); }
-    .env-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-    .env-table th { text-align: left; padding: 7px 12px; font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: #52525b; border-bottom: 1px solid var(--border); }
-    .env-table td { padding: 9px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    .env-table tr:last-child td { border-bottom: none; }
-    .env-table td:first-child { font-family: var(--mono); font-size: 11.5px; color: var(--text); white-space: nowrap; }
-    .env-table td:last-child { color: #a1a1aa; }
-    .badge { display:inline-flex; align-items:center; padding:2px 7px; border-radius:99px; font-size:10px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; white-space:nowrap; }
-    .badge-req { background:rgba(248,113,113,.11); color:#f87171; border:1px solid rgba(248,113,113,.22); }
-    .badge-opt { background:rgba(96,165,250,.10); color:#60a5fa; border:1px solid rgba(96,165,250,.22); }
-    .badge-auto { background:rgba(74,222,128,.10); color:var(--ok); border:1px solid rgba(74,222,128,.22); }
-    .badge-rec { background:rgba(251,191,36,.10); color:var(--warn); border:1px solid rgba(251,191,36,.22); }
-    .steps { padding: 18px 24px; font-family: var(--mono); font-size: 12.5px; line-height: 2; color: #a1a1aa; }
-    .steps span { color: var(--text); }
-    .steps code { font-size: 11.5px; background: #09090b; border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; }
+  .table-wrap { overflow-x: auto; margin: 0 0 20px; border: 1px solid var(--border); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
+  th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  th { background: var(--bg-soft); font-weight: 600; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  td:first-child { white-space: nowrap; }
+  td code { white-space: nowrap; }
+  td.num, th.num { text-align: right; }
 
-    /* Features */
-    .feat-grid {
-      display: grid; grid-template-columns: repeat(2, 1fr);
-      gap: 1px; background: var(--border);
-      border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
-    }
-    @media (max-width: 800px) { .feat-grid { grid-template-columns: 1fr; } }
-    .feat-cell { background: var(--bg); padding: 24px 26px; }
-    .feat-cell h3 { font-size: 13.5px; font-weight: 600; margin-bottom: 8px; }
-    .feat-cell p { font-size: 13px; color: #a1a1aa; line-height: 1.6; }
-    .feat-cell p code { font-family: var(--mono); font-size: 11.5px; color: var(--text); }
+  .steps { counter-reset: step; list-style: none; padding: 0; }
+  .steps > li { counter-increment: step; position: relative; padding-left: 40px; margin: 0 0 24px; }
+  .steps > li::before {
+    content: counter(step); position: absolute; left: 0; top: 0; width: 26px; height: 26px;
+    border: 1px solid var(--border); border-radius: 50%; font-size: 13px; font-weight: 600;
+    display: grid; place-items: center; color: var(--muted); background: var(--bg-soft);
+  }
+  .steps > li > p:first-child { margin-bottom: 8px; }
+  .steps pre { margin-top: 10px; }
 
-    /* Who it's for */
-    .fit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--border); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; margin-top: 36px; }
-    @media (max-width: 800px) { .fit-grid { grid-template-columns: 1fr; } }
-    .fit-col { background: var(--surface); padding: 0; }
-    .fit-col-header { padding: 16px 24px 14px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 9px; }
-    .fit-badge { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; padding: 3px 9px; border-radius: 99px; }
-    .fit-badge-yes { background: rgba(74,222,128,0.1); color: #4ade80; }
-    .fit-badge-no  { background: rgba(248,113,113,0.1); color: #f87171; }
-    .fit-list { list-style: none; }
-    .fit-item { display: flex; gap: 13px; align-items: flex-start; padding: 16px 24px; border-bottom: 1px solid var(--border); }
-    .fit-item:last-child { border-bottom: none; }
-    .fit-icon { flex-shrink: 0; margin-top: 2px; }
-    .fit-item-title { font-size: 13.5px; font-weight: 600; color: var(--text); margin-bottom: 3px; line-height: 1.4; }
-    .fit-item-desc { font-size: 12.5px; color: var(--sub); line-height: 1.65; }
+  .pager { display: flex; gap: 12px; margin-top: 64px; padding-top: 24px; border-top: 1px solid var(--border); font-size: 14px; color: var(--muted); }
 
-    /* Docs layout */
-    .docs-layout { display: grid; grid-template-columns: 240px 1fr; }
-    .sidebar { position: sticky; top: 56px; align-self: start;
-      height: calc(100vh - 56px); overflow-y: auto; overflow-x: hidden;
-      border-right: 1px solid var(--border); padding: 24px 0;
-      scrollbar-width: thin; scrollbar-color: var(--border) transparent;
+  @media (max-width: 900px) {
+    .menu-btn { display: inline-flex; }
+    .sidebar {
+      position: fixed; left: 0; top: 56px; bottom: 0; height: auto; z-index: 200;
+      background: var(--bg); transform: translateX(-100%); transition: transform 0.18s ease;
+      width: min(300px, 86vw); border-right: 1px solid var(--border);
     }
-    .sidebar::-webkit-scrollbar { width: 3px; }
-    .sidebar::-webkit-scrollbar-thumb { background: var(--border-2); border-radius: 2px; }
-    .sidebar-brand { display: none; }
-    .sidebar-group { margin-bottom: 4px; }
-    .sidebar-group-label {
-      display: flex; align-items: center; justify-content: space-between;
-      width: 100%; background: none; border: none; cursor: pointer; text-align: left;
-      font-size: 10px; font-weight: 700; letter-spacing: 0.12em;
-      text-transform: uppercase; color: var(--dim); padding: 6px 16px 6px 20px;
-      border-radius: 5px; transition: color 0.1s;
-    }
-    .sidebar-group-label:hover { color: var(--sub); }
-    .sidebar-chevron { flex-shrink: 0; transition: transform 0.18s ease; color: var(--dim); }
-    .sidebar-group.collapsed .sidebar-chevron { transform: rotate(-90deg); }
-    .sidebar-group-items { overflow: hidden; }
-    .sidebar-group.collapsed .sidebar-group-items { display: none; }
-    .sidebar-link {
-      display: block; padding: 5px 20px; font-size: 13px;
-      color: var(--sub); line-height: 1.45; white-space: nowrap;
-      overflow: hidden; text-overflow: ellipsis;
-      border-left: 2px solid transparent; transition: color 0.1s, border-color 0.1s;
-    }
-    .sidebar-link:hover { color: var(--text); }
-    .sidebar-link.active { color: var(--text); border-left-color: var(--accent); }
-    .sidebar-link.sub { padding-left: 30px; font-size: 12px; }
-    .docs-main { min-width: 0; }
-    .docs-main .section { max-width: none; margin: 0; }
-    @media (max-width: 900px) {
-      .docs-layout { grid-template-columns: 1fr; }
-      .sidebar { display: none; }
-    }
-
-    /* Mobile nav + sidebar drawer */
-    .nav-menu-btn {
-      display: none; align-items: center; justify-content: center;
-      width: 36px; height: 36px; padding: 0;
-      background: none; border: none; border-radius: 6px;
-      color: var(--sub); cursor: pointer; flex-shrink: 0;
-    }
-    .nav-menu-btn:hover { background: var(--surface); color: var(--text); }
-    .sidebar-overlay {
-      display: none; position: fixed; inset: 0;
-      background: rgba(0, 0, 0, 0.55); z-index: 299;
-    }
-    .sidebar-overlay.active { display: block; }
-    .sidebar-brand {
-      display: none; align-items: center; gap: 9px;
-      padding: 16px 20px; border-bottom: 1px solid var(--border);
-      font-size: 15px; font-weight: 600; letter-spacing: -0.01em;
-      color: var(--text);
-    }
-    .sidebar-brand-icon {
-      width: 24px; height: 24px; background: var(--accent); border-radius: 5px;
-      display: flex; align-items: center; justify-content: center;
-      font-size: 14px; color: #09090b; flex-shrink: 0;
-    }
-
-    /* Footer */
-    .footer-wrap { border-top: 1px solid var(--border); }
-    footer { max-width: 1080px; margin: 0 auto; padding: 26px 28px; display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: #52525b; }
-    footer a { color: #52525b; transition: color 0.12s; }
-    footer a:hover { color: #a1a1aa; }
-    .footer-links { display: flex; gap: 20px; }
-
-    @media (max-width: 900px) {
-      nav { grid-template-columns: 1fr auto; }
-      .nav-right { padding: 0 16px; gap: 12px; }
-      .nav-menu-btn { display: flex; }
-      .sidebar {
-        display: block;
-        position: fixed; top: 0; left: 0;
-        width: min(280px, 85vw); height: 100dvh;
-        z-index: 300; background: var(--bg);
-        border-right: 1px solid var(--border);
-        transform: translateX(-100%);
-        transition: transform 0.22s ease;
-        padding: 0 0 32px; overflow-y: auto;
-      }
-      .sidebar.open { transform: translateX(0); }
-      .sidebar-brand { display: flex; }
-    }
-
-    @media (max-width: 800px) {
-      .hero-grid { grid-template-columns: 1fr; gap: 36px; }
-      .two-col { grid-template-columns: 1fr; }
-      .nav-link { display: none; }
-      .section { padding: 48px 18px; }
-    }
-
-    @media (max-width: 600px) {
-      footer { flex-direction: column; align-items: flex-start; gap: 12px; }
-      .arch-flow { padding: 16px 14px; gap: 0; }
-      .snippet-body { font-size: 11.5px; }
-    }
-  </style>
+    body.nav-open .sidebar { transform: none; }
+    body.nav-open .overlay { display: block; position: fixed; inset: 56px 0 0 0; background: rgba(0,0,0,0.4); z-index: 150; }
+    body.nav-open { overflow: hidden; }
+    main { padding: 28px 18px 72px; }
+    h1 { font-size: 1.65rem; }
+    h2 { font-size: 1.3rem; margin-top: 44px; }
+  }
+  @media (max-width: 560px) {
+    body { font-size: 15.5px; }
+    pre code { font-size: 12.5px; padding: 12px; }
+    .topbar a.ext.hide-sm { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) { .sidebar { transition: none; } }
+</style>
 </head>
 <body>
-
-<div class="wip-bar">
-  <strong>Beta.</strong> Experimental — core APIs are stable, schema may change between minor versions. Contributions and feedback are welcome.
-</div>
-
-<div class="nav-wrap">
-  <nav>
-    <a href="#" class="logo">
-      <span class="logo-icon">&#9889;</span>
-      BurstGrid
-    </a>
-    <div class="nav-right">
-      <a href="#how-it-works" class="nav-link">How it works</a>
-      <a href="#get-started" class="nav-link">Set it up</a>
-      <a href="#features" class="nav-link">Why BurstGrid</a>
-      <button class="nav-menu-btn" id="navMenuBtn" aria-label="Toggle navigation" aria-expanded="false">
-        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><line x1="2" y1="5" x2="16" y2="5"/><line x1="2" y1="9" x2="16" y2="9"/><line x1="2" y1="13" x2="16" y2="13"/></svg>
-      </button>
-      <a href="https://github.com/gbudjeakp/burstgrid" target="_blank" rel="noopener" class="gh-btn">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-        GitHub
-      </a>
-    </div>
-  </nav>
-</div>
-
-<div class="sidebar-overlay" id="sidebarOverlay"></div>
-
-<div class="docs-layout">
-  <aside class="sidebar" id="sidebar">
-    <div class="sidebar-brand">
-      <span class="sidebar-brand-icon">&#9889;</span>
-      BurstGrid
-    </div>
-    <div class="sidebar-nav">
-      <div class="sidebar-group">
-        <button class="sidebar-group-label" data-group>
-          <span>Overview</span>
-          <svg class="sidebar-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="2,4 6,8 10,4"/></svg>
-        </button>
-        <div class="sidebar-group-items">
-          <a href="#" class="sidebar-link">Introduction</a>
-          <a href="#who-its-for" class="sidebar-link">Who it&rsquo;s for</a>
-          <a href="#how-it-works" class="sidebar-link">How it works</a>
-        </div>
-      </div>
-      <div class="sidebar-group">
-        <button class="sidebar-group-label" data-group>
-          <span>Set it up</span>
-          <svg class="sidebar-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="2,4 6,8 10,4"/></svg>
-        </button>
-        <div class="sidebar-group-items">
-          <a href="#get-started" class="sidebar-link">Setup guide</a>
-          <a href="#step-github-app" class="sidebar-link sub">GitHub App</a>
-          <a href="#step-scheduler" class="sidebar-link sub">Setup &amp; deploy</a>
-          <a href="#step-rootfs" class="sidebar-link sub">Workers boot</a>
-          <a href="#step-workflows" class="sidebar-link sub">Workflows</a>
-        </div>
-      </div>
-      <div class="sidebar-group">
-        <button class="sidebar-group-label" data-group>
-          <span>Configuration</span>
-          <svg class="sidebar-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="2,4 6,8 10,4"/></svg>
-        </button>
-        <div class="sidebar-group-items">
-          <a href="#configuration" class="sidebar-link">Overview</a>
-          <a href="#config-env-reference" class="sidebar-link sub">Environment reference</a>
-          <a href="#config-runtime" class="sidebar-link sub">Runtime safety</a>
-          <a href="#config-spot" class="sidebar-link sub">Spot handling</a>
-          <a href="#config-scheduler-ha" class="sidebar-link sub">Scheduler HA</a>
-          <a href="#config-shape-matrix" class="sidebar-link sub">Shape matrix</a>
-          <a href="#config-cache" class="sidebar-link sub">Actions cache</a>
-          <a href="#config-concurrency" class="sidebar-link sub">Per-repo limits</a>
-          <a href="#config-dynamodb" class="sidebar-link sub">DynamoDB</a>
-          <a href="#config-redis" class="sidebar-link sub">Redis queue</a>
-          <a href="#config-sqs" class="sidebar-link sub">SQS queue</a>
-          <a href="#config-snapshot" class="sidebar-link sub">Snapshot pool</a>
-          <a href="#config-otel" class="sidebar-link sub">OTel collector</a>
-          <a href="#config-scale-down" class="sidebar-link sub">Scale-down</a>
-          <a href="#config-scheduler-down" class="sidebar-link sub">Scheduler-down alerts</a>
-        </div>
-      </div>
-      <div class="sidebar-group">
-        <button class="sidebar-group-label" data-group>
-          <span>Features</span>
-          <svg class="sidebar-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="2,4 6,8 10,4"/></svg>
-        </button>
-        <div class="sidebar-group-items">
-          <a href="#features" class="sidebar-link">Why BurstGrid</a>
-        </div>
-      </div>
-      <div class="sidebar-group">
-        <button class="sidebar-group-label" data-group>
-          <span>Custom images</span>
-          <svg class="sidebar-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="2,4 6,8 10,4"/></svg>
-        </button>
-        <div class="sidebar-group-items">
-          <a href="#custom-images" class="sidebar-link">Image catalog</a>
-          <a href="#image-template" class="sidebar-link sub">Dockerfile template</a>
-          <a href="#image-build" class="sidebar-link sub">Build the .img</a>
-          <a href="#image-register" class="sidebar-link sub">Register + use</a>
-        </div>
-      </div>
-      <div class="sidebar-group">
-        <button class="sidebar-group-label" data-group>
-          <span>GPU / AI</span>
-          <svg class="sidebar-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="2,4 6,8 10,4"/></svg>
-        </button>
-        <div class="sidebar-group-items">
-          <a href="#gpu-ai" class="sidebar-link">GPU workloads</a>
-          <a href="#gpu-ami" class="sidebar-link sub">Pre-baked AMI</a>
-          <a href="#gpu-fleet" class="sidebar-link sub">Fleet config</a>
-        </div>
-      </div>
-      <div class="sidebar-group">
-        <button class="sidebar-group-label" data-group>
-          <span>Project</span>
-          <svg class="sidebar-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="2,4 6,8 10,4"/></svg>
-        </button>
-        <div class="sidebar-group-items">
-          <a href="https://github.com/gbudjeakp/burstgrid/blob/main/CHANGELOG.md" target="_blank" rel="noopener" class="sidebar-link">Changelog</a>
-          <a href="https://github.com/gbudjeakp/burstgrid/issues" target="_blank" rel="noopener" class="sidebar-link">Issues</a>
-          <a href="https://github.com/gbudjeakp/burstgrid" target="_blank" rel="noopener" class="sidebar-link">GitHub</a>
-        </div>
-      </div>
-    </div>
-  </aside>
-  <div class="docs-main">
-
-<!-- Hero -->
-<div class="section" style="padding-top:96px;padding-bottom:96px;text-align:center;">
-  <div style="max-width:700px;margin:0 auto;">
-    <div class="wip-pill">Open source &middot; Beta</div>
-    <h1>CI at any scale.<br/>Your EC2. Spot pricing.<br/><em>150ms cold start.</em></h1>
-    <p class="hero-sub" style="margin-left:auto;margin-right:auto;">
-      Run hundreds of concurrent GitHub Actions jobs on EC2 you control, billed at spot rates &mdash; not GitHub&rsquo;s per-minute price. Each job gets a fresh Firecracker microVM: dedicated kernel, clean filesystem, boots in 150&nbsp;ms, gone when it&rsquo;s done. No shared state. No secret bleed.
-      <br/><br/>
-      Try the full scheduler and worker loop on any machine with <code>BURSTGRID_MODE=simulate</code> &mdash; no EC2, no KVM needed.
-    </p>
-    <div class="hero-actions" style="justify-content:center;">
-      <a href="#get-started" class="btn btn-accent">Set it up</a>
-      <a href="https://github.com/gbudjeakp/burstgrid" class="btn btn-ghost" target="_blank" rel="noopener">View on GitHub</a>
-    </div>
-  </div>
-
-  <div class="arch-diagram" style="margin-top:48px;">
-    <div class="arch-title">Job lifecycle</div>
-    <div class="arch-flow">
-
-      <!-- 1. GitHub Actions -->
-      <div class="arch-node">
-        <div class="arch-icon-ring" style="background:#0d1117;border-color:#30363d;">
-          <svg width="22" height="22" viewBox="0 0 16 16" fill="#c9d1d9"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-        </div>
-        <div class="arch-node-name">GitHub Actions</div>
-        <div class="arch-node-sub">workflow_job<br>queued</div>
-      </div>
-
-      <!-- webhook POST -->
-      <div class="arch-conn">
-        <span class="arch-conn-lbl">HMAC-verified</span>
-        <svg class="arch-conn-line" height="14" viewBox="0 0 100 14" preserveAspectRatio="none"><line x1="2" y1="7" x2="86" y2="7" stroke="#2a2a32" stroke-width="1.5"/><polyline points="78,3 88,7 78,11" stroke="#2a2a32" stroke-width="1.5" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
-        <span class="arch-conn-dim">webhook POST</span>
-      </div>
-
-      <!-- 2. Scheduler -->
-      <div class="arch-node">
-        <div class="arch-icon-ring" style="background:var(--accent-lo);border-color:#2e1608;">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#f97316" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-        </div>
-        <div class="arch-node-name">Scheduler</div>
-        <div class="arch-node-sub">verify &middot; queue<br>tier &middot; route</div>
-      </div>
-
-      <!-- SSE stream -->
-      <div class="arch-conn">
-        <span class="arch-conn-lbl">job assignment</span>
-        <svg class="arch-conn-line" height="14" viewBox="0 0 100 14" preserveAspectRatio="none"><line x1="2" y1="7" x2="86" y2="7" stroke="#2a2a32" stroke-width="1.5"/><polyline points="78,3 88,7 78,11" stroke="#2a2a32" stroke-width="1.5" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
-        <span class="arch-conn-dim">SSE push</span>
-      </div>
-
-      <!-- 3. Worker Agent -->
-      <div class="arch-node">
-        <div class="arch-icon-ring" style="background:#0a1520;border-color:#0f2340;">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6" stroke-width="3"/><line x1="6" y1="18" x2="6.01" y2="18" stroke-width="3"/></svg>
-        </div>
-        <div class="arch-node-name">Worker Agent</div>
-        <div class="arch-node-sub">bare-metal EC2<br>KVM host</div>
-      </div>
-
-      <!-- Firecracker API -->
-      <div class="arch-conn">
-        <span class="arch-conn-lbl">Firecracker API</span>
-        <svg class="arch-conn-line" height="14" viewBox="0 0 100 14" preserveAspectRatio="none"><line x1="2" y1="7" x2="86" y2="7" stroke="#2a2a32" stroke-width="1.5"/><polyline points="78,3 88,7 78,11" stroke="#2a2a32" stroke-width="1.5" fill="none" stroke-linejoin="round" stroke-linecap="round"/></svg>
-        <span class="arch-conn-dim">boot &middot; config</span>
-      </div>
-
-      <!-- 4. microVM -->
-      <div class="arch-node">
-        <div class="arch-icon-ring" style="background:#0d1a0f;border-color:#1e3a12;">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-        </div>
-        <div class="arch-node-name">microVM</div>
-        <div class="arch-node-sub">isolated kernel<br>run &middot; destroy</div>
-      </div>
-
-    </div>
-    <div class="arch-stats">
-      <div class="arch-stat">
-        <span class="arch-stat-n">&lt;5ms</span>
-        <span class="arch-stat-d">dispatch</span>
-      </div>
-      <div class="arch-stat">
-        <span class="arch-stat-n">~150ms</span>
-        <span class="arch-stat-d">VM boot</span>
-      </div>
-      <div class="arch-stat">
-        <span class="arch-stat-n">0</span>
-        <span class="arch-stat-d">shared state</span>
-      </div>
-    </div>
-  </div>
-</div>
-
-<hr class="rule" />
-
-<!-- Who it's for -->
-<div class="section" id="who-its-for">
-  <div class="label">Fit</div>
-  <h2>Is BurstGrid right for you?</h2>
-  <p class="section-desc">BurstGrid is not the right tool for everyone. Here is when it makes sense and when it does not.</p>
-
-  <div class="fit-grid">
-    <div class="fit-col">
-      <div class="fit-col-header">
-        <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(74,222,128,0.15)"/><path d="M4 7l2 2 4-4" stroke="#4ade80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span class="fit-badge fit-badge-yes">Good fit</span>
-      </div>
-      <ul class="fit-list">
-        <li class="fit-item">
-          <svg class="fit-icon" width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(74,222,128,0.12)"/><path d="M4 7l2 2 4-4" stroke="#4ade80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <div><div class="fit-item-title">Security or compliance requirements</div><div class="fit-item-desc">SOC 2, HIPAA, or FedRAMP workloads that require kernel-level isolation per job. Containers share a kernel; Firecracker microVMs do not. Secrets and filesystem state are gone when the job exits.</div></div>
-        </li>
-        <li class="fit-item">
-          <svg class="fit-icon" width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(74,222,128,0.12)"/><path d="M4 7l2 2 4-4" stroke="#4ade80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <div><div class="fit-item-title">High concurrency, steady load</div><div class="fit-item-desc">Running 20+ jobs simultaneously most of the day. Packing many microVMs onto bare metal beats per-instance EC2 pricing above roughly 15 concurrent jobs.</div></div>
-        </li>
-        <li class="fit-item">
-          <svg class="fit-icon" width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(74,222,128,0.12)"/><path d="M4 7l2 2 4-4" stroke="#4ade80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <div><div class="fit-item-title">Short, frequent jobs</div><div class="fit-item-desc">150 ms VM boot versus 60&ndash;90 s EC2 cold start. On commit-heavy repos that gap is the CI wait time, not overhead.</div></div>
-        </li>
-      </ul>
-    </div>
-    <div class="fit-col">
-      <div class="fit-col-header">
-        <svg width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(248,113,113,0.15)"/><path d="M5 5l4 4M9 5l-4 4" stroke="#f87171" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span class="fit-badge fit-badge-no">Not a good fit</span>
-      </div>
-      <ul class="fit-list">
-        <li class="fit-item">
-          <svg class="fit-icon" width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(248,113,113,0.12)"/><path d="M5 5l4 4M9 5l-4 4" stroke="#f87171" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <div><div class="fit-item-title">Spiky or low-volume load</div><div class="fit-item-desc">BurstGrid requires warm bare-metal capacity at a fixed floor cost. If load is unpredictable or under ~50 jobs per day, <a href="https://github.com/github-aws-runners/terraform-aws-github-runner" target="_blank" rel="noopener">terraform-aws-github-runner</a> provisions ephemeral EC2 spot instances and scales to zero &mdash; a better fit.</div></div>
-        </li>
-        <li class="fit-item">
-          <svg class="fit-icon" width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(248,113,113,0.12)"/><path d="M5 5l4 4M9 5l-4 4" stroke="#f87171" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <div><div class="fit-item-title">Already on Kubernetes</div><div class="fit-item-desc">ARC (Actions Runner Controller) integrates directly with an existing cluster. If you are already on EKS or GKE, ARC is the right call.</div></div>
-        </li>
-        <li class="fit-item">
-          <svg class="fit-icon" width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="7" fill="rgba(248,113,113,0.12)"/><path d="M5 5l4 4M9 5l-4 4" stroke="#f87171" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <div><div class="fit-item-title">Windows runners</div><div class="fit-item-desc">Firecracker is Linux-only. Windows jobs are not supported.</div></div>
-        </li>
-      </ul>
-    </div>
-  </div>
-</div>
-
-<hr class="rule" />
-
-<!-- How it works -->
-<div class="section" id="how-it-works">
-  <div class="label">The flow</div>
-  <h2>Webhook to running job in four hops</h2>
-  <p class="section-desc">No Kubernetes. No job-path message broker. Just a webhook, a scheduler queue, a persistent SSE connection, and a VM that exists for exactly as long as the job does.</p>
-
-  <div class="flow">
-    <div class="flow-step" id="flow-webhook">
-      <div class="flow-left"><div class="flow-num on">1</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">GitHub fires a <code>workflow_job</code> webhook</div>
-        <div class="flow-body">
-          The moment a workflow job is queued, GitHub POSTs a signed <code>workflow_job</code> event to your scheduler.
-          BurstGrid verifies the <code>X-Hub-Signature-256</code> HMAC before doing anything else.
-          If the signature doesn&rsquo;t match, the request is dropped. If the queue is full, it returns <code>503</code>;
-          GitHub will retry the delivery for up to <strong>72 hours</strong>, so nothing is lost.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">POST /webhook/github &nbsp;&mdash;&nbsp; X-GitHub-Event: workflow_job</div>
-          <div class="snippet-body"><span class="s-cm">{</span>
-  <span class="s-key">"action"</span>:       <span class="s-str">"queued"</span>,
-  <span class="s-key">"workflow_job"</span>: {
-    <span class="s-key">"id"</span>:      <span class="s-num">32145678</span>,
-    <span class="s-key">"run_id"</span>:  <span class="s-num">9821034</span>,
-    <span class="s-key">"labels"</span>:  [<span class="s-str">"self-hosted"</span>, <span class="s-str">"linux"</span>, <span class="s-str">"burstgrid:size=large"</span>],
-    <span class="s-key">"status"</span>:  <span class="s-str">"queued"</span>
-  },
-  <span class="s-key">"repository"</span>:   { <span class="s-key">"full_name"</span>: <span class="s-str">"acme/monorepo"</span> }
-<span class="s-cm">}</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="flow-token">
-      <div class="flow-left"><div class="flow-num on">2</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Scheduler mints a runner token and enqueues the job</div>
-        <div class="flow-body">
-          BurstGrid authenticates as your GitHub App installation and calls the Runners API to generate a
-          <strong>one-time registration token</strong> for the target repo. The token and job metadata go into a
-          priority queue partitioned by tier. <code>critical</code> jobs always jump ahead of <code>standard</code> ones.
-          Token generation is protected by a circuit breaker: after 5 consecutive GitHub API failures,
-          the scheduler opens the circuit and returns <code>503</code> until the API recovers.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">POST /repos/acme/monorepo/actions/runners/registration-token</div>
-          <div class="snippet-body"><span class="s-cm">// one-time token injected into the VM via kernel boot args</span>
-<span class="s-cm">{</span>
-  <span class="s-key">"token"</span>:      <span class="s-str">"AABCDEFGHIJKLMNOPQ"</span>,
-  <span class="s-key">"expires_at"</span>: <span class="s-str">"2026-08-25T11:30:00Z"</span>
-<span class="s-cm">}</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="flow-dispatch">
-      <div class="flow-left"><div class="flow-num on">3</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Router matches the job to a worker and pushes over SSE</div>
-        <div class="flow-body">
-          The router checks the job&rsquo;s size label (<code>burstgrid:size=large</code> &rarr; 4&nbsp;vCPU / 4&nbsp;GiB) against every connected
-          worker&rsquo;s free resources and capability labels. The first worker that fits gets the assignment pushed
-          as a JSON event over its persistent SSE connection, the same open HTTP response it&rsquo;s been holding
-          since it registered. No database read. No poll. Dispatch latency is typically under 5&nbsp;ms.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">SSE &rarr; worker-i-0a3f2b &nbsp;(persistent connection)</div>
-          <div class="snippet-body"><span class="s-hl">data: </span><span class="s-cm">{</span>
-  <span class="s-key">"jobId"</span>:       <span class="s-str">"3d9f..."</span>,
-  <span class="s-key">"runnerToken"</span>: <span class="s-str">"AABCDEFGHIJKLMNOPQ"</span>,
-  <span class="s-key">"labels"</span>:      [<span class="s-str">"self-hosted"</span>, <span class="s-str">"linux"</span>, <span class="s-str">"burstgrid:size=large"</span>],
-  <span class="s-key">"vcpus"</span>:        <span class="s-num">4</span>,
-  <span class="s-key">"memoryMiB"</span>:    <span class="s-num">4096</span>
-<span class="s-cm">}</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="flow-boot">
-      <div class="flow-left"><div class="flow-num on">4</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Worker boots a Firecracker VM; runner picks up the job</div>
-        <div class="flow-body">
-          The worker agent calls the Firecracker Unix socket API to boot a microVM with exactly the requested
-          vCPU and RAM. Non-secret network hints are passed as boot args; runner/cache secrets are delivered through
-          Firecracker MMDS by default so they do not appear in guest <code>/proc/cmdline</code>. The init script
-          inside the VM reads MMDS, calls <code>./config.sh --ephemeral</code> to register with GitHub,
-          then <code>./run.sh</code> to execute the job. When it exits, the VM is killed, the disk is discarded,
-          and the slot is freed. The rootfs is <strong>never reused</strong>.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">Firecracker API &rarr; PUT /boot-source</div>
-          <div class="snippet-body"><span class="s-cm">{</span>
-  <span class="s-key">"kernel_image_path"</span>: <span class="s-str">"/opt/burstgrid/vmlinux"</span>,
-  <span class="s-key">"boot_args"</span>: <span class="s-str">"console=ttyS0 reboot=k panic=1 init_on_free=1 nomodule
-    MMDS_MODE=1 GUEST_IP=172.20.0.2 GATEWAY=172.20.0.1"</span>
-<span class="s-cm">}</span></div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<hr class="rule" />
-
-<!-- Get started -->
-<div class="section" id="get-started">
-  <div class="label">Get started</div>
-  <h2>From zero to running jobs</h2>
-  <p class="section-desc">Four steps. Steps 1&ndash;2 take minutes. Step 3 handles building, uploading, and provisioning in one command.</p>
-
-  <div class="flow">
-
-    <div class="flow-step" id="step-github-app">
-      <div class="flow-left"><div class="flow-num on">1</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Create a GitHub App</div>
-        <div class="flow-body">
-          Go to <strong>Settings &rarr; Developer Settings &rarr; GitHub Apps &rarr; New GitHub App</strong>.
-          Set the webhook URL to <code>https://your-scheduler/webhook/github</code> and generate a secret.
-          Grant <strong>Administration: read&nbsp;&amp;&nbsp;write</strong> and <strong>Actions: read</strong>, then subscribe to <strong>workflow_job</strong> events.
-          Download the private key PEM and install the App on your org.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">Scheduler environment variables</div>
-          <div class="snippet-body"><span class="s-cm"># GitHub App (full CI integration, recommended for orgs)</span>
-<span class="s-key">GITHUB_APP_ID</span>=<span class="s-str">123456</span>
-<span class="s-key">GITHUB_PRIVATE_KEY_PATH</span>=<span class="s-str">/run/secrets/burstgrid.pem</span>
-<span class="s-cm"># — or — GITHUB_TOKEN=ghp_xxx  (personal access token, simpler for single-repo testing)</span>
-
-<span class="s-key">BURSTGRID_WEBHOOK_SECRET</span>=<span class="s-str">your-webhook-secret</span>
-<span class="s-key">BURSTGRID_WORKER_TOKEN</span>=<span class="s-str">your-shared-secret</span>   <span class="s-cm"># workers must present this as Bearer token</span>
-<span class="s-key">BURSTGRID_PORT</span>=<span class="s-num">8080</span>                         <span class="s-cm"># default; set BURSTGRID_ADDR to restrict bind</span>
-<span class="s-cm"># optional: set OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 to enable telemetry</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="step-scheduler">
-      <div class="flow-left"><div class="flow-num on">2</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Run <code>burstgrid setup</code>, then <code>burstgrid deploy</code>, then <code>burstgrid init</code></div>
-        <div class="flow-body">
-          <code>burstgrid setup</code> detects your default VPC, public subnet, and the latest Ubuntu 24.04 AMI automatically,
-          generates webhook and worker secrets in AWS Systems Manager Parameter Store (SSM), and writes
-          <code>deploy/terraform/terraform.tfvars</code> for you.
-          Then <code>burstgrid deploy</code> builds the binaries, uploads them to S3, and calls <code>terraform apply</code>.
-          Finally, <code>burstgrid init</code> reads the deployed EC2 Launch Templates and writes their IDs back into
-          <code>burstgrid.config.yaml</code> — the autoscaler won&rsquo;t launch workers without these.
-          No digging around the AWS console.
-        </div>
-        <div class="card" style="margin:16px 0;">
-          <strong>Production secret source: SSM SecureString (default).</strong>
-          The scheduler and workers fetch <code>/burstgrid/webhook-secret</code> and
-          <code>/burstgrid/worker-token</code> with their instance IAM roles after boot. This keeps
-          secrets out of Terraform state and EC2 user data. Add the GitHub credential you use as
-          <code>/burstgrid/github-app-private-key</code> or <code>/burstgrid/github-token</code>.
-          Use <code>npx burstgrid setup --secret-source terraform</code> only for the legacy path,
-          where secrets are written to <code>terraform.tfvars</code> and embedded in launch data.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">Step 1 — scaffold terraform.tfvars</div>
-          <div class="snippet-body"><span class="t-p">$</span> <span class="t-cmd">npx burstgrid setup</span>
-
-BurstGrid setup
-
-  <span class="t-ok">✓</span> Account                      123456789012 (us-east-1)
-  <span class="t-ok">✓</span> Default VPC                  vpc-0e1f2a3b4c5d6789
-  <span class="t-ok">✓</span> Public subnet                subnet-0a2b3c4d5e6f7890
-  <span class="t-ok">✓</span> Ubuntu 24.04 ARM64 AMI       ami-0d3e4f5a6b7c8d9e0
-  <span class="t-ok">✓</span> S3 bucket                    burstgrid-123456789012
-  <span class="t-ok">✓</span> Webhook secret               (generated → SSM)
-  <span class="t-ok">✓</span> Worker token                 (generated → SSM)
-  <span class="t-ok">✓</span> Secret source                SSM Parameter Store (/burstgrid)
-
-  Wrote deploy/terraform/terraform.tfvars
-
-Next steps:
-
-  1. Request AWS vCPU quota increase (required for multiple workers):
-       https://us-east-1.console.aws.amazon.com/servicequotas/home/services/ec2/quotas
-       Search "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances"
-       Each c6g.metal worker uses 64 vCPUs. Default account limit is often 32-64.
-       Also request "All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests".
-
-  2. Build rootfs images and upload to S3 (run on an ARM64 host with Docker):
-       <span class="s-cm"># Default rootfs — for standard CI jobs:</span>
-       ./scripts/build-rootfs.sh rootfs/template/Dockerfile /tmp/rootfs-arm64.img 4G arm64 --compress
-       aws s3 cp /tmp/rootfs-arm64.img.gz s3://burstgrid-123456789012/rootfs-arm64.img.gz
-       <span class="s-cm"># Docker-heavy rootfs — for jobs with Docker-in-Docker, databases, etc.:</span>
-       ./scripts/build-rootfs.sh rootfs/ubuntu-docker/Dockerfile /tmp/rootfs-arm64-ubuntu-docker.img 16G arm64 --compress
-       aws s3 cp /tmp/rootfs-arm64-ubuntu-docker.img.gz s3://burstgrid-123456789012/rootfs-arm64-ubuntu-docker.img.gz
-       <span class="s-cm"># Download the Firecracker-compatible ARM64 kernel:</span>
-       curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/aarch64/vmlinux-6.1.102 -o /tmp/vmlinux-aarch64
-       aws s3 cp /tmp/vmlinux-aarch64 s3://burstgrid-123456789012/vmlinux-aarch64
-
-  3. Set GitHub credentials (choose one):
-       GitHub App (recommended):  aws ssm put-parameter --name /burstgrid/github-app-private-key --type SecureString --value "$(cat app.pem)"
-       Personal access token:     aws ssm put-parameter --name /burstgrid/github-token --type SecureString --value &lt;token&gt;
-
-  4. Deploy infrastructure:
-       npx burstgrid deploy
-
-  5. Populate burstgrid.config.yaml with the new launch template IDs:
-       npx burstgrid init
-
-  6. Register GitHub webhook:
-       GitHub repo &rarr; Settings &rarr; Webhooks &rarr; Add webhook
-       Payload URL:   http://&lt;scheduler-ip&gt;:8080/webhook
-       Content type:  application/json
-       Secret:        &lt;value in SSM /burstgrid/webhook-secret&gt;
-       Events:        select "Workflow jobs" (workflow_job)</div>
-        </div>
-        <div class="snippet" style="margin-top:10px;">
-          <div class="snippet-tab">Step 2 — build, upload, and provision</div>
-          <div class="snippet-body"><span class="t-p">$</span> <span class="t-cmd">npx burstgrid deploy</span>
-<span class="t-ok">[deploy]</span> bucket=burstgrid-123456789012 region=us-east-1
-<span class="t-ok">[deploy]</span> Building…
-<span class="t-ok">[deploy]</span> upload dist/scheduler.mjs → s3://burstgrid-123456789012/scheduler.mjs
-<span class="t-ok">[deploy]</span> upload dist/worker-agent.mjs → s3://burstgrid-123456789012/worker-agent.mjs
-<span class="t-ok">[deploy]</span> Running terraform apply in deploy/terraform…
-<span class="t-ok">[deploy]</span> Done.
-
-<span class="t-cm"># Options</span>
-<span class="t-p">$</span> <span class="t-cmd">npx burstgrid deploy --bucket my-bucket --no-terraform --dry-run</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="step-rootfs">
-      <div class="flow-left"><div class="flow-num on">3</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Workers boot automatically</div>
-        <div class="flow-body">
-          Each worker EC2 instance runs the userdata bootstrap script injected by Terraform. On first boot it installs Node,
-          downloads <code>worker-agent.mjs</code> from S3, and starts the agent as a systemd service. The agent connects to
-          the scheduler over SSE, registers its available vCPUs and memory, and begins accepting jobs. No SSH, no manual
-          setup on each host &mdash; scale up by increasing <code>max_workers</code> in your fleet config.
-          For <strong>Firecracker mode</strong> (microVM isolation), you additionally need a Linux kernel binary and a rootfs
-          ext4 image on each host. See the <a href="#custom-images">Custom images</a> section for how to build them.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">Worker agent — key environment variables</div>
-          <div class="snippet-body"><span class="s-key">BURSTGRID_SCHEDULER_URL</span>=<span class="s-str">http://10.0.1.50:8080</span>
-<span class="s-key">BURSTGRID_WORKER_TOKEN</span>=<span class="s-str">your-worker-token</span>
-<span class="s-key">BURSTGRID_MODE</span>=<span class="s-str">firecracker</span>         <span class="s-cm"># firecracker | process (GPU) | simulate (local dev)</span>
-<span class="s-key">BURSTGRID_VM_IMAGE</span>=<span class="s-str">/opt/images/runner.img</span>   <span class="s-cm"># Firecracker mode only</span>
-<span class="s-key">BURSTGRID_KERNEL</span>=<span class="s-str">/opt/images/vmlinux</span>      <span class="s-cm"># Firecracker mode only</span>
-<span class="s-key">BURSTGRID_SLOTS</span>=<span class="s-num">8</span>                    <span class="s-cm"># concurrent VMs / processes per host</span></div>
-        </div>
-        <div style="margin-top:20px;padding:16px 20px;background:#0d1a0f;border:1px solid #1e3a12;border-radius:8px;">
-          <div style="font-size:13px;font-weight:600;color:#4ade80;margin-bottom:8px;">Simulate mode &mdash; try the full loop without EC2 or KVM</div>
-          <p style="font-size:13.5px;color:#a1a1aa;line-height:1.7;margin:0 0 12px;">
-            Set <code>BURSTGRID_MODE=simulate</code> on any machine to run the complete scheduler and worker agent loop in-process.
-            No Firecracker binary, no KVM, no AWS account required. Simulate mode exercises the full path: webhook &rarr; queue &rarr;
-            router &rarr; worker dispatch &rarr; job execution (in a child process). Per-repo concurrency limits, the S3 cache
-            protocol, and all routing logic work identically. No config file required &mdash; every setting can be provided as an
-            environment variable. When you&rsquo;re ready to go to production, run <code>burstgrid deploy</code> and nothing else changes.
-          </p>
-          <div class="snippet" style="margin:0;">
-            <div class="snippet-tab">Minimal env vars for simulate mode (no YAML config file needed)</div>
-            <div class="snippet-body"><span class="s-key">BURSTGRID_MODE</span>=<span class="s-str">simulate</span>
-<span class="s-key">BURSTGRID_WEBHOOK_SECRET</span>=<span class="s-str">dev-secret</span>
-<span class="s-key">BURSTGRID_WORKER_TOKEN</span>=<span class="s-str">dev-token</span>
-<span class="s-key">GITHUB_TOKEN</span>=<span class="s-str">ghp_xxx</span>             <span class="s-cm"># or GITHUB_APP_ID + GITHUB_PRIVATE_KEY_PATH</span>
-<span class="s-key">BURSTGRID_REDIS_URL</span>=<span class="s-str">redis://localhost:6379</span>  <span class="s-cm"># optional — omit for in-memory queue</span>
-<span class="s-key">BURSTGRID_REPO_CONCURRENCY</span>=<span class="s-num">10</span>      <span class="s-cm"># per-repo concurrency cap, applies in simulate too</span>
-
-<span class="t-p">$</span> <span class="t-cmd">npx burstgrid scheduler</span>    <span class="s-cm"># terminal 1</span>
-<span class="t-p">$</span> <span class="t-cmd">npx burstgrid worker</span>       <span class="s-cm"># terminal 2 (or more)</span></div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="step-workflows">
-      <div class="flow-left"><div class="flow-num on">4</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Point your workflows at BurstGrid</div>
-        <div class="flow-body">
-          Add <code>self-hosted</code> and a <code>burstgrid:size=</code> label to any job&rsquo;s <code>runs-on</code>.
-          That&rsquo;s the only change needed in your workflow files. The scheduler reads the label, picks the right worker fleet,
-          and boots a microVM sized to match. GPU jobs add <code>gpu</code> and land on workers that advertise that capability.
-          No routing config required on your end.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">.github/workflows/ci.yml</div>
-          <div class="snippet-body"><span class="s-key">jobs</span>:
-  <span class="s-key">test</span>:
-    <span class="s-key">runs-on</span>: [<span class="s-str">self-hosted</span>, <span class="s-str">linux</span>, <span class="s-str">burstgrid:size=large</span>]
-    <span class="s-key">steps</span>:
-      - <span class="s-key">uses</span>: <span class="s-str">actions/checkout@v4</span>
-      - <span class="s-key">run</span>: <span class="s-str">pnpm test</span>
-
-  <span class="s-key">train</span>:
-    <span class="s-key">runs-on</span>: [<span class="s-str">self-hosted</span>, <span class="s-str">linux</span>, <span class="s-str">gpu</span>, <span class="s-str">burstgrid:size=4xlarge</span>]
-    <span class="s-key">steps</span>:
-      - <span class="s-key">run</span>: <span class="s-str">python train.py</span></div>
-        </div>
-      </div>
-    </div>
-
-  </div>
-</div>
-
-<hr class="rule" />
-
-<!-- Configuration -->
-<div class="section" id="configuration">
-  <div class="label">Configuration</div>
-  <h2>Environment variables and config, without guessing</h2>
-  <p class="section-desc">Start with <code>npx burstgrid setup</code>, then use <code>npx burstgrid doctor</code> before a real run. Terraform fills most production variables for you; local and custom deployments can use the reference below.</p>
-
-  <div class="two-col">
-    <div class="card">
-      <h3>Recommended operator flow</h3>
-      <div class="steps">
-        <span>1.</span> <code>npx burstgrid setup</code> — writes Terraform vars and secrets<br>
-        <span>2.</span> Build/upload rootfs + kernel artifacts<br>
-        <span>3.</span> <code>npx burstgrid deploy</code> — uploads binaries and applies infra<br>
-        <span>4.</span> <code>npx burstgrid init</code> — writes launch template IDs<br>
-        <span>5.</span> <code>npx burstgrid doctor</code> — preflight safety and blast-radius checks
-      </div>
-    </div>
-    <div class="card">
-      <h3>Legend</h3>
-      <table class="env-table">
-        <tbody>
-          <tr><td><span class="badge badge-req">Required</span></td><td>Must be provided unless the listed alternative is used.</td></tr>
-          <tr><td><span class="badge badge-auto">Auto</span></td><td>Usually generated by Terraform userdata or <code>setup</code>.</td></tr>
-          <tr><td><span class="badge badge-opt">Optional</span></td><td>Enables an extra feature or overrides a default.</td></tr>
-          <tr><td><span class="badge badge-rec">Recommended</span></td><td>Strongly recommended for production or realistic tests.</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </div>
-
-  <div class="card" id="config-env-reference" style="margin-bottom:16px;">
-    <h3>Scheduler environment</h3>
-    <table class="env-table">
-      <thead><tr><th>Variable</th><th>Status</th><th>Used by</th><th>What it does</th></tr></thead>
-      <tbody>
-        <tr><td>GITHUB_APP_ID + GITHUB_PRIVATE_KEY_PATH</td><td><span class="badge badge-req">Required</span></td><td>scheduler</td><td>Recommended auth path for minting ephemeral runner registration tokens. Use <code>GITHUB_PRIVATE_KEY</code> instead of path if injecting PEM text directly, or use <code>GITHUB_TOKEN</code> for simpler single-repo tests.</td></tr>
-        <tr><td>GITHUB_TOKEN</td><td><span class="badge badge-req">Alternative</span></td><td>scheduler</td><td>Simpler PAT-based auth for single-repo tests. Use instead of GitHub App credentials.</td></tr>
-        <tr><td>BURSTGRID_WEBHOOK_SECRET</td><td><span class="badge badge-rec">Recommended</span></td><td>scheduler</td><td>Validates GitHub webhook HMAC. Empty is allowed for local dev only.</td></tr>
-        <tr><td>BURSTGRID_WORKER_TOKEN</td><td><span class="badge badge-rec">Recommended</span></td><td>scheduler + worker</td><td>Shared bearer token for worker registration, heartbeat, stream, status, and evict routes. Empty disables worker auth for local dev.</td></tr>
-        <tr><td>BURSTGRID_FLEETS</td><td><span class="badge badge-auto">Auto</span></td><td>scheduler</td><td>JSON fleet config rendered by Terraform. Prefer <code>autoscaler.fleets</code> in YAML for local/manual config.</td></tr>
-        <tr><td>BURSTGRID_SPOT_QUEUE_URL</td><td><span class="badge badge-auto">Auto</span></td><td>scheduler</td><td>SQS queue receiving EC2 spot interruption warnings. The scheduler consumes it centrally and requeues jobs from the affected worker.</td></tr>
-        <tr><td>BURSTGRID_ADDR / BURSTGRID_PORT</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td>Bind address and port. Defaults: <code>0.0.0.0</code> and <code>8080</code>.</td></tr>
-        <tr><td>BURSTGRID_CONFIG / BURSTGRID_CONFIG_PATH</td><td><span class="badge badge-opt">Optional</span></td><td>all processes</td><td>Path to <code>burstgrid.config.yaml</code>. Defaults to project-root <code>burstgrid.config.yaml</code>.</td></tr>
-        <tr><td>BURSTGRID_MAX_QUEUE_DEPTH</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td>Queue admission limit before returning <code>503</code> to GitHub so it retries webhook delivery.</td></tr>
-        <tr><td>BURSTGRID_WATCHED_REPOS</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td>Comma-separated <code>owner/repo</code> list for periodic reconcile of queued GitHub jobs missed by webhook delivery.</td></tr>
-        <tr><td>BURSTGRID_RECONCILE_INTERVAL_MS</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td>Reconciler interval. Defaults to 120 seconds.</td></tr>
-        <tr><td>BURSTGRID_AUTOSCALER</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td><code>true|false|1|0</code> override for <code>autoscaler.enabled</code>.</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <div class="card" style="margin-bottom:16px;">
-    <h3>Worker environment</h3>
-    <table class="env-table">
-      <thead><tr><th>Variable</th><th>Status</th><th>Mode</th><th>What it does</th></tr></thead>
-      <tbody>
-        <tr><td>BURSTGRID_SCHEDULER_URL</td><td><span class="badge badge-req">Required</span></td><td>all</td><td>Scheduler URL the worker registers against.</td></tr>
-        <tr><td>BURSTGRID_WORKER_ID</td><td><span class="badge badge-auto">Auto</span></td><td>all</td><td>Worker identity. Defaults to EC2 instance ID when metadata is available.</td></tr>
-        <tr><td>BURSTGRID_WORKER_TOKEN</td><td><span class="badge badge-rec">Recommended</span></td><td>all</td><td>Bearer token sent to scheduler. Must match scheduler <code>BURSTGRID_WORKER_TOKEN</code>.</td></tr>
-        <tr><td>BURSTGRID_MODE</td><td><span class="badge badge-opt">Optional</span></td><td>all</td><td><code>firecracker</code> (default), <code>process</code> for GPU/bare-metal, or <code>simulate</code> for local dev.</td></tr>
-        <tr><td>BURSTGRID_SLOTS</td><td><span class="badge badge-auto">Auto</span></td><td>all</td><td>Max concurrent jobs on this worker. Terraform sets this from fleet <code>slots_per_worker</code>; local default is half CPU count.</td></tr>
-        <tr><td>BURSTGRID_VCPUS / BURSTGRID_MEMORY_MIB</td><td><span class="badge badge-opt">Optional</span></td><td>all</td><td>Advertised worker capacity. Defaults to host CPU and memory.</td></tr>
-        <tr><td>BURSTGRID_CAPABILITIES</td><td><span class="badge badge-opt">Optional</span></td><td>all</td><td>Comma-separated labels the worker can serve, e.g. <code>linux,arm64,docker,gpu</code>. Defaults are auto-detected.</td></tr>
-        <tr><td>BURSTGRID_VM_IMAGE / BURSTGRID_KERNEL</td><td><span class="badge badge-req">Required</span></td><td>firecracker</td><td>Rootfs image and kernel path for microVM boot. Terraform userdata defaults to <code>/var/lib/burstgrid/rootfs.img</code> and <code>/var/lib/burstgrid/vmlinux</code>.</td></tr>
-        <tr><td>BURSTGRID_IMAGE_DIR</td><td><span class="badge badge-opt">Optional</span></td><td>firecracker</td><td>Directory for <code>burstgrid:image=&lt;name&gt;</code> rootfs resolution.</td></tr>
-        <tr><td>BURSTGRID_SECRET_DELIVERY</td><td><span class="badge badge-rec">Recommended</span></td><td>firecracker</td><td><code>mmds</code> (default) keeps runner/cache tokens out of guest <code>/proc/cmdline</code>. <code>cmdline</code> is emergency rollback for old rootfs images.</td></tr>
-        <tr><td>BURSTGRID_USE_JAILER</td><td><span class="badge badge-rec">Recommended</span></td><td>firecracker</td><td>Runs Firecracker through jailer chroot + uid/gid drop when host is prepared for it.</td></tr>
-        <tr><td>BURSTGRID_SNAPSHOT_POOL_SIZE</td><td><span class="badge badge-opt">Optional</span></td><td>firecracker</td><td>Pre-warmed snapshot count per worker for faster first dispatch.</td></tr>
-        <tr><td>BURSTGRID_RUNNER_PATH</td><td><span class="badge badge-opt">Optional</span></td><td>process</td><td>Runner script path for process/GPU mode. Defaults to <code>./run.sh</code>.</td></tr>
-        <tr><td>BURSTGRID_SSH_PUBLIC_KEY</td><td><span class="badge badge-opt">Optional</span></td><td>firecracker</td><td>Debug SSH public key injected into guests only when rootfs has <code>sshd</code>. No host port is opened.</td></tr>
-        <tr><td>BURSTGRID_HEALTH_PORT</td><td><span class="badge badge-opt">Optional</span></td><td>all</td><td>Worker health endpoint port. Default <code>9090</code>.</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <div class="card" style="margin-bottom:16px;">
-    <h3>Shared optional services</h3>
-    <table class="env-table">
-      <thead><tr><th>Variable</th><th>Status</th><th>Set on</th><th>What it does</th></tr></thead>
-      <tbody>
-        <tr><td>OTEL_EXPORTER_OTLP_ENDPOINT</td><td><span class="badge badge-rec">Recommended</span></td><td>scheduler + worker</td><td>Enables OTel metrics, traces, app logs, microVM console logs, and per-VM CPU/memory. Point to collector HTTP endpoint, e.g. <code>http://localhost:4318</code>.</td></tr>
-        <tr><td>BURSTGRID_S3_CACHE_BUCKET / REGION</td><td><span class="badge badge-opt">Optional</span></td><td>worker</td><td>Starts the S3-backed Actions cache server and injects cache env into VM guests.</td></tr>
-        <tr><td>BURSTGRID_RUNNER_SCOPE</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td><code>repo|org</code> (default <code>repo</code>). <code>org</code> registers ephemeral runners at organization level; the App needs the org &ldquo;Self-hosted runners&rdquo; read &amp; write permission.</td></tr>
-        <tr><td>BURSTGRID_GUEST_ROLE_ARN</td><td><span class="badge badge-opt">Optional</span></td><td>worker</td><td>IAM role the worker assumes to give job code in VMs short-lived, per-repo AWS credentials (ECS credentials protocol). Unset = guests get none. The role must trust the worker instance role.</td></tr>
-        <tr><td>BURSTGRID_GUEST_ENV</td><td><span class="badge badge-opt">Optional</span></td><td>worker</td><td>JSON object of extra environment variables for job code in every VM, e.g. <code>{"NIX_CONFIG":"extra-substituters = https://niks3.example.com"}</code>. Use it to point any cache or tool (Nix, niks3, GOPROXY, npm registry) at your own endpoint. Visible to jobs: no secrets.</td></tr>
-        <tr><td>BURSTGRID_CACHE_RESULTS_URL</td><td><span class="badge badge-opt">Optional</span></td><td>worker</td><td>Cache API v2 server URL (trailing slash), e.g. falcondev gha-cache-server. VMs patch the runner binary to keep it, enabling actions/cache v4, buildx type=gha and per-branch scoping. The server must proxy artifact traffic to GitHub. Unset = GitHub cache / built-in v1 cache.</td></tr>
-        <tr><td>BURSTGRID_DNS_SERVERS</td><td><span class="badge badge-opt">Optional</span></td><td>worker</td><td>Comma-separated DNS resolvers for guest VMs (default <code>8.8.8.8,8.8.4.4</code>). Use your VPC resolver to reach internal names.</td></tr>
-        <tr><td>BURSTGRID_REGISTRY_MIRROR</td><td><span class="badge badge-opt">Optional</span></td><td>worker</td><td>Docker registry mirror passed into Firecracker guests.</td></tr>
-        <tr><td>BURSTGRID_REDIS_URL</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td>Redis-backed durable queue and worker registry.</td></tr>
-        <tr><td>BURSTGRID_SQS_QUEUE_URL / REGION</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td>Optional SQS job queue backend. Different from the spot-interruption queue Terraform wires as <code>BURSTGRID_SPOT_QUEUE_URL</code>.</td></tr>
-        <tr><td>BURSTGRID_DYNAMODB_TABLE / REGION</td><td><span class="badge badge-opt">Optional</span></td><td>scheduler</td><td>Append-only job event history for queued/dispatched/running/completed/failed transitions.</td></tr>
-        <tr><td>BURSTGRID_S3_BUCKET</td><td><span class="badge badge-opt">Optional</span></td><td>CLI</td><td>Artifact bucket fallback for <code>build</code>, <code>deploy</code>, and <code>bake-ami</code> commands.</td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <div class="feat-grid" style="margin-bottom:1px;">
-    <div class="feat-cell" id="config-runtime">
-      <h3>Runtime safety defaults</h3>
-      <p><code>worker.secretDelivery: mmds</code> is the default. It keeps runner tokens, cache tokens, repo URLs, registry mirrors, and debug SSH keys out of the guest kernel command line. The guest init fetches them from Firecracker MMDS after networking is up.</p>
-      <div class="snippet" style="margin-top:14px;"><div class="snippet-body"><span class="s-key">worker</span>:
-  <span class="s-key">secretDelivery</span>: <span class="s-str">mmds</span>
-  <span class="s-key">snapshotPool</span>:
-    <span class="s-key">size</span>: <span class="s-num">1</span></div></div>
-    </div>
-    <div class="feat-cell" id="config-spot">
-      <h3>Spot interruption handling</h3>
-      <p>The scheduler consumes the EC2 spot SQS queue centrally and reacts to two signals, not one. A <strong>rebalance recommendation</strong> (soft, earlier, no guaranteed follow-up) cordons the worker &mdash; stop placing new jobs there, leave running jobs alone &mdash; and immediately asks the autoscaler for replacement capacity instead of waiting on a timer. The hard <strong>interruption warning</strong> (~2 min notice) still drains that worker's tracked jobs now and requeues them. <code>maxPackUtilization</code>/<code>maxActiveJobsPerWorker</code> are static density caps on top of that, not a substitute for it.</p>
-      <div class="snippet" style="margin-top:14px;"><div class="snippet-body"><span class="s-key">scheduler</span>:
-  <span class="s-key">maxPackUtilization</span>: <span class="s-num">0.7</span>
-  <span class="s-key">maxActiveJobsPerWorker</span>: <span class="s-num">8</span>
-
-<span class="s-key">autoscaler</span>:
-  <span class="s-key">fleets</span>:
-    - <span class="s-key">name</span>: <span class="s-str">critical</span>
-      <span class="s-key">capacityType</span>: <span class="s-str">on-demand</span></div></div>
-    </div>
-    <div class="feat-cell" id="config-scheduler-ha">
-      <h3>Scheduler availability (HA)</h3>
-      <p>The scheduler always runs behind a public ALB (webhook path only, GitHub IPs only, HTTPS) and a self-healing Auto Scaling group spanning two or more AZs. Workers reach it privately through an internal ALB. A new version is rolled out by launching the replacement, waiting for it to pass the ALB health check, then draining the old instance (readiness fails so it receives no new webhooks, and it finishes in-flight work for up to 5 minutes). Scheduler state is in memory unless Redis is configured, so jobs queued but not yet dispatched at the moment of replacement rely on GitHub re-delivering the webhook or the reconciler; running jobs are unaffected.</p>
-      <div class="snippet" style="margin-top:14px;"><div class="snippet-body"><span class="s-key">scheduler_subnet_ids</span>   = [<span class="s-str">"subnet-aaaa"</span>, <span class="s-str">"subnet-bbbb"</span>] <span class="s-cm"># public, 2+ AZs (required)</span>
-<span class="s-key">scheduler_domain_name</span>  = <span class="s-str">"hooks.example.com"</span>        <span class="s-cm"># certificate + DNS created for you</span>
-<span class="s-key">route53_zone_id</span>        = <span class="s-str">"Z0123456789"</span></div></div>
-    </div>
-  </div>
-
-  <p class="section-desc" style="margin-top:24px;margin-bottom:28px;">BurstGrid does not checkpoint an arbitrary running shell process mid-step. Interrupted spot jobs rerun from the workflow's last durable boundary. Make reruns cheap with <code>actions/cache</code>, artifacts at phase boundaries, and smaller dependent jobs instead of one giant step.</p>
-
-  <h2 style="margin-top:28px;">Optional feature examples</h2>
-  <p class="section-desc">Each feature below activates with one environment variable or a small YAML block.</p>
-  <div class="feat-grid">
-
-    <div class="feat-cell" id="config-shape-matrix">
-      <h3>Shape matrix (size &times; family)</h3>
-      <p><code>burstgrid:size=</code> picks the vCPU tier; <code>burstgrid:family=</code> picks an independent memory multiplier &mdash; <code>compute</code> (0.5&times;), <code>general</code> (1&times;, default), or <code>memory</code> (2&times;). Combine both for a full shape matrix without a dedicated size entry per combination.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">runs-on</span>: [self-hosted, <span class="s-str">burstgrid:size=xlarge</span>, <span class="s-str">burstgrid:family=memory</span>]
-<span class="s-cm"># 8 vCPU / 16 GiB instead of the default 8 vCPU / 8 GiB</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-cache">
-      <h3>GitHub Actions cache (S3)</h3>
-      <p>BurstGrid serves the GitHub Actions cache protocol directly over S3. Set the bucket and <code>actions/cache</code> works in every job without any workflow changes. Cache keys are scoped per repo. For cache API v2 (actions/cache v4, buildx <code>type=gha</code>) and per-branch scoping, set <code>BURSTGRID_CACHE_RESULTS_URL</code> to a v2 server such as falcondev gha-cache-server.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">BURSTGRID_S3_CACHE_BUCKET</span>=<span class="s-str">my-cache-bucket</span>
-<span class="s-key">BURSTGRID_S3_CACHE_REGION</span>=<span class="s-str">us-east-1</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-concurrency">
-      <h3>Per-repo concurrency limits</h3>
-      <p>Cap how many jobs a single repo runs at once. Org wildcards apply fleet-wide; repo-specific entries take priority. Jobs over the cap stay queued — not dropped.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">BURSTGRID_REPO_CONCURRENCY</span>=<span class="s-num">10</span>  <span class="s-cm"># default for any repo</span>
-<span class="s-cm"># — or in burstgrid.config.yaml —</span>
-<span class="s-key">scheduler</span>:
-  <span class="s-key">concurrencyLimits</span>:
-    <span class="s-key">myorg/*</span>: <span class="s-num">20</span>
-    <span class="s-key">myorg/monorepo</span>: <span class="s-num">5</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-dynamodb">
-      <h3>DynamoDB deduplication</h3>
-      <p>Store job state in DynamoDB so duplicate webhook deliveries are silently dropped and already-running jobs survive a scheduler restart. The table is created by the Terraform module.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">BURSTGRID_DYNAMODB_TABLE</span>=<span class="s-str">burstgrid-jobs</span>
-<span class="s-key">BURSTGRID_DYNAMODB_REGION</span>=<span class="s-str">us-east-1</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-redis">
-      <h3>Redis queue</h3>
-      <p>Replace the in-memory queue with Redis. Required if you run more than one scheduler replica or want queued jobs to survive process restarts. ElastiCache or any Redis-compatible endpoint works.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">BURSTGRID_REDIS_URL</span>=<span class="s-str">redis://your-elasticache:6379</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-sqs">
-      <h3>SQS queue</h3>
-      <p>Use SQS as the durable queue backend — no Redis needed. Jobs survive restarts and can be retried on failure. Useful when you want AWS-native durability without a separate cache cluster.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">BURSTGRID_SQS_QUEUE_URL</span>=<span class="s-str">https://sqs.us-east-1.amazonaws.com/123456/burstgrid</span>
-<span class="s-key">BURSTGRID_SQS_REGION</span>=<span class="s-str">us-east-1</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-snapshot">
-      <h3>Snapshot pool (fast boot)</h3>
-      <p>Pre-boot <em>N</em> Firecracker VMs and hold them as memory snapshots so the first job on a fresh worker starts instantly instead of waiting 150&nbsp;ms. Set on workers, not the scheduler. The pool refills in the background after each use.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">BURSTGRID_SNAPSHOT_POOL_SIZE</span>=<span class="s-num">4</span>  <span class="s-cm"># set on the worker agent</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-otel">
-      <h3>OpenTelemetry collector</h3>
-      <p>The bundled collector (<code>deploy/otel-collector/collector.yaml</code>) is wired into both the scheduler and workers but off by default, since it needs exporter credentials. Store those as a multi-line SSM SecureString, then flip one Terraform variable &mdash; both roles run <code>otelcol-contrib</code> locally and export to it over loopback, no credentials in user data.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="t-p">$</span> <span class="t-cmd">aws ssm put-parameter --name /burstgrid/otel-collector-env --type SecureString \</span>
-  <span class="t-cmd">--value $'GRAFANA_OTLP_ENDPOINT=...\nGRAFANA_INSTANCE_ID=123\nGRAFANA_API_KEY=...'</span>
-
-<span class="s-key">otel_collector_enabled</span> = <span class="s-str">true</span>  <span class="s-cm"># terraform.tfvars</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-scale-down">
-      <h3>Scale-down</h3>
-      <p>Idle workers terminate automatically after 300&nbsp;s. One warm standby is kept per fleet by default to avoid a cold-start on the next job landing there. Disable the warm standby if you'd rather scale all the way to zero between bursts.</p>
-      <div class="snippet" style="margin-top:14px;">
-        <div class="snippet-body"><span class="s-key">scaleDownAfterIdleSec</span>: <span class="s-num">0</span>  <span class="s-cm"># per-fleet — disables the warm standby</span></div>
-      </div>
-    </div>
-
-    <div class="feat-cell" id="config-scheduler-down">
-      <h3>Knowing when the scheduler itself is down</h3>
-      <p>Most alerts in <code>deploy/grafana/alerts.yaml</code> describe symptoms (queue backed up, no capable workers) that assume the scheduler process is alive and exporting metrics. Two alerts specifically watch the scheduler's own health: <code>BurstGridSchedulerDown</code> fires on <code>absent_over_time()</code> of a core gauge &mdash; a dead process emits nothing, so absence is the only signal. <code>BurstGridSchedulerCrashLooping</code> fires on repeated process starts in a short window, catching a crash loop fast enough to dodge the absence check. Both still depend on the scheduler's own OTel export path working at all &mdash; add an external uptime check (Synthetic Monitoring, UptimeRobot, or a CloudWatch alarm on the HA mode's ALB target group) against <code>GET /health</code> for a fully independent signal.</p>
-    </div>
-
-  </div>
-</div>
-
-<hr class="rule" />
-
-<!-- Custom images -->
-<div class="section" id="custom-images">
-  <div class="label">Custom images</div>
-  <h2>Your Dockerfile is your image spec</h2>
-  <p class="section-desc">Every rootfs is built from a Dockerfile you own. Copy the template, add your tools, build once, reference by name. The image catalog in config maps label names to paths with no hardcoded conventions.</p>
-
-  <div class="flow">
-    <div class="flow-step" id="image-template">
-      <div class="flow-left"><div class="flow-num on">1</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Start from the template</div>
-        <div class="flow-body">
-          <code>rootfs/template/Dockerfile</code> is a commented starting point. Every section (base OS, system packages,
-          Docker daemon, language runtimes, pre-warmed caches, runner binary) is labelled and optional.
-          Copy it and delete what you don&rsquo;t need.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">rootfs/my-image/Dockerfile (after copying template)</div>
-          <div class="snippet-body">FROM ubuntu:22.04
-
-RUN apt-get update &amp;&amp; apt-get install -y \
-    ca-certificates curl git libicu70 libssl3 \
-    <span class="s-hl">python3 python3-pip build-essential</span>  <span class="s-cm"># your additions</span>
-
-<span class="s-cm"># pre-warm pip cache so jobs don&rsquo;t wait for installs</span>
-RUN pip install pytest boto3 requests
-
-<span class="s-cm"># runner binary (required)</span>
-ARG RUNNER_VERSION=2.317.0
-RUN mkdir -p /opt/actions-runner &amp;&amp; cd /opt/actions-runner \
- &amp;&amp; curl -fsSL &quot;https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz&quot; \
-    | tar -xz &amp;&amp; ./bin/installdependencies.sh</div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="image-build">
-      <div class="flow-left"><div class="flow-num on">2</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Build the .img</div>
-        <div class="flow-body">
-          <code>burstgrid build</code> wraps <code>scripts/build-rootfs.sh</code> &mdash; it runs <code>docker export</code>
-          + <code>mkfs.ext4</code> to turn any Dockerfile into a bootable ext4 image, injects
-          <code>scripts/vm-init.sh</code> as the PID&nbsp;1 init script, and optionally uploads to S3.
-          The Dockerfile can live anywhere in your repo; <code>rootfs/my-image/</code> is just the convention
-          used in these examples. The image name is derived from the directory name.
-          Build output goes to <code>$TMPDIR/burstgrid-images/&lt;name&gt;.img</code> by default &mdash;
-          use <code>--out</code> to override. Pass <code>--push</code> to upload to S3 immediately;
-          the bucket auto-detects from <code>terraform.tfvars</code> or <code>BURSTGRID_S3_BUCKET</code>.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">Build + upload to S3 in one command</div>
-          <div class="snippet-body"><span class="t-p">$</span> <span class="t-cmd">npx burstgrid build rootfs/my-image/Dockerfile --size 4G --push</span>
-<span class="t-ok">[build]</span> image=my-image size=4G bucket=burstgrid-123456789012 prefix=rootfs/
-<span class="t-ok">[build]</span> Building Docker image from rootfs/my-image/Dockerfile…
-<span class="t-ok">[build]</span> Exporting filesystem…
-<span class="t-ok">[build]</span> Creating 4G ext4 image…
-<span class="t-ok">[build]</span> done → /tmp/burstgrid-images/my-image.img (1.2G on disk)
-<span class="t-ok">[build]</span> upload my-image.img → s3://burstgrid-123456789012/rootfs/my-image.img
-<span class="t-ok">[build]</span> Done.
-
-<span class="s-cm"># then pull to each worker:</span>
-<span class="t-p">$</span> <span class="t-cmd">ssh worker-01 "aws s3 cp s3://burstgrid-123456789012/rootfs/my-image.img /opt/images/"</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="image-register">
-      <div class="flow-left"><div class="flow-num on">3</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Register and use</div>
-        <div class="flow-body">
-          Add the image to the <code>worker.images</code> catalog in <code>burstgrid.config.yaml</code>.
-          The <code>name</code> field is what jobs put in their <code>runs-on</code> label.
-          The <code>path</code> is the local path <strong>on each worker host</strong> where the
-          <code>.img</code> file lives after being pulled from S3 &mdash; it can be anything, <code>/opt/images/</code>
-          is just the convention used in these examples. All other fields are optional metadata.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">burstgrid.config.yaml</div>
-          <div class="snippet-body"><span class="s-key">worker</span>:
-  <span class="s-key">images</span>:
-    - <span class="s-key">name</span>:         <span class="s-str">my-image</span>          <span class="s-cm"># used in runs-on</span>
-      <span class="s-key">path</span>:         <span class="s-str">/opt/images/my-image.img</span>
-      <span class="s-key">description</span>: <span class="s-str">"Ubuntu 22.04 + Python 3 + pytest"</span>
-      <span class="s-key">os</span>:           <span class="s-str">ubuntu-22.04</span>
-      <span class="s-key">tools</span>:        [python3, pip, git, curl]</div>
-        </div>
-        <div class="snippet" style="margin-top:12px">
-          <div class="snippet-tab">.github/workflows/ci.yml</div>
-          <div class="snippet-body"><span class="s-key">jobs</span>:
-  <span class="s-key">test</span>:
-    <span class="s-key">runs-on</span>: [self-hosted, <span class="s-str">burstgrid:image=my-image</span>]</div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<hr class="rule" />
-
-<!-- GPU / AI -->
-<div class="section" id="gpu-ai">
-  <div class="label">GPU / AI</div>
-  <h2>GPU jobs run directly on the host</h2>
-  <p class="section-desc">Firecracker has no GPU passthrough. GPU and ML jobs are routed to dedicated EC2 GPU instances that run the Actions runner natively, with no microVM in the path. The host AMI is pre-baked with CUDA, ML frameworks, and optionally Docker + NVIDIA Container Toolkit.</p>
-
-  <div class="flow">
-    <div class="flow-step" id="gpu-ami">
-      <div class="flow-left"><div class="flow-num on">1</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Define a GPU AMI profile</div>
-        <div class="flow-body">
-          Build an EC2 AMI with your GPU stack pre-installed (CUDA drivers, PyTorch, model weights, etc.).
-          Register it in <code>burstgrid.config.yaml</code> under <code>gpuAmis</code>.
-          All config keys use camelCase — snake_case keys will fail Zod validation at startup.
-          Docker and the NVIDIA Container Toolkit can be included. <code>docker run --gpus all</code> works natively on the host.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">burstgrid.config.yaml</div>
-          <div class="snippet-body"><span class="s-key">gpuAmis</span>:
-  - <span class="s-key">name</span>:            <span class="s-str">my-gpu-profile</span>        <span class="s-cm"># referenced in runs-on label</span>
-    <span class="s-key">amiId</span>:           <span class="s-str">ami-xxxxxxxxxxxxxxxxx</span>  <span class="s-cm"># your pre-baked GPU AMI</span>
-    <span class="s-key">region</span>:          <span class="s-str">us-east-1</span>
-    <span class="s-key">cudaVersion</span>:     <span class="s-str">"12.x"</span>                 <span class="s-cm"># informational only</span>
-    <span class="s-key">instanceFamilies</span>: [g4dn, g5, p3]
-    <span class="s-key">dockerEnabled</span>:   <span class="s-str">true</span>
-    <span class="s-key">cachedPackages</span>:  [torch, transformers]     <span class="s-cm"># pip packages pre-installed in the AMI</span>
-    <span class="s-key">cachedModels</span>:    [org/model-name]           <span class="s-cm"># HuggingFace model IDs pre-downloaded</span>
-    <span class="s-key">env</span>:
-      <span class="s-key">TORCH_HOME</span>: <span class="s-str">/opt/model-cache</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="flow-step" id="gpu-fleet">
-      <div class="flow-left"><div class="flow-num on">2</div><div class="flow-line"></div></div>
-      <div class="flow-right">
-        <div class="flow-title">Configure the GPU autoscaler fleet</div>
-        <div class="flow-body">
-          Add a fleet entry with <code>gpuAmiId</code> and <code>instanceType</code> — these override the Launch Template's default AMI and instance type for this fleet.
-          Set <code>capacityType: spot</code> to use EC2 Spot (significant cost savings for ML workloads).
-          Workers on these instances should register with <code>BURSTGRID_MODE=process</code> and a <code>gpu</code> capability;
-          only GPU-labelled jobs will land on them.
-        </div>
-        <div class="snippet">
-          <div class="snippet-tab">autoscaler fleet + workflow label</div>
-          <div class="snippet-body"><span class="s-cm"># burstgrid.config.yaml — all keys are camelCase</span>
-<span class="s-key">autoscaler</span>:
-  <span class="s-key">fleets</span>:
-    - <span class="s-key">name</span>:             <span class="s-str">gpu-ai</span>
-      <span class="s-key">sizeTag</span>:          <span class="s-str">burstgrid:gpu</span>
-      <span class="s-key">launchTemplateId</span>: <span class="s-str">lt-gpu-base</span>
-      <span class="s-key">gpuAmiId</span>:         <span class="s-str">ami-0d3e4f5a6b7c8d9e0</span>
-      <span class="s-key">instanceType</span>:     <span class="s-str">g4dn.xlarge</span>
-      <span class="s-key">capacityType</span>:     <span class="s-str">spot</span>          <span class="s-cm"># spot | on-demand</span>
-      <span class="s-key">maxWorkers</span>:       <span class="s-num">5</span>
-      <span class="s-key">slotsPerWorker</span>:   <span class="s-num">1</span>             <span class="s-cm"># 1 job at a time on each GPU host</span>
-      <span class="s-key">scaleUpThreshold</span>: <span class="s-num">0</span>
-      <span class="s-key">subnetIds</span>:        [subnet-gpu-az1]
-
-<span class="s-cm"># workflow label that routes to this fleet</span>
-<span class="s-key">runs-on</span>: [self-hosted, <span class="s-str">burstgrid:gpu</span>]</div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<hr class="rule" />
-
-<!-- Features -->
-<div class="section" id="features">
-  <div class="label">Why BurstGrid</div>
-  <h2>Container isolation isn't enough</h2>
-  <p class="section-desc">When jobs handle secrets, run privileged operations, or modify the Docker daemon, sharing a kernel is a liability. VM-per-job removes the class of problem entirely.</p>
-  <div class="feat-grid">
-    <div class="feat-cell">
-      <h3>A real kernel per job</h3>
-      <p>Not a container &mdash; a Firecracker microVM with its own kernel, booted in under 200&nbsp;ms and destroyed on exit. Secrets, file descriptors, and kernel state vanish when the job does. No shared surface between jobs.</p>
-    </div>
-    <div class="feat-cell">
-      <h3>150 ms to running, not 90 seconds</h3>
-      <p>EC2 cold starts take 60&ndash;90 seconds: provision, OS boot, runner registration. A microVM takes 150&nbsp;ms. On short, frequent jobs that gap is most of the CI wait time &mdash; not overhead.</p>
-    </div>
-    <div class="feat-cell">
-      <h3>Dense scheduling on bare metal</h3>
-      <p>One host runs 20+ microVMs simultaneously with exact size matching and zero overcommit. Above roughly 15 concurrent jobs, that density makes bare metal cheaper per job than a fresh EC2 instance each time.</p>
-    </div>
-    <div class="feat-cell">
-      <h3>One binary. No orchestration layer.</h3>
-      <p>The scheduler is a single process: webhook in, SSE push to workers, done. No Lambda functions to package, no SQS queues to tune, no Terraform state to maintain.</p>
-    </div>
-  </div>
-</div>
-
-  </div><!-- .docs-main -->
-</div><!-- .docs-layout -->
-
-<hr class="rule" />
-
-<div class="footer-wrap">
-  <footer>
-    <span>BurstGrid &mdash; open source, MIT License</span>
-    <div class="footer-links">
-      <a href="https://github.com/gbudjeakp/burstgrid/blob/main/CHANGELOG.md" target="_blank" rel="noopener">Changelog</a>
-      <a href="https://github.com/gbudjeakp/burstgrid" target="_blank" rel="noopener">GitHub</a>
-      <a href="https://github.com/gbudjeakp/burstgrid/issues" target="_blank" rel="noopener">Issues</a>
-      <a href="https://github.com/gbudjeakp/burstgrid/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
-    </div>
-  </footer>
+<a class="skip" href="#content">Skip to content</a>
+
+<header class="topbar">
+  <button class="menu-btn" id="menuBtn" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar">
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg>
+  </button>
+  <a class="brand" href="#top">BurstGrid</a>
+  <span class="spacer"></span>
+  <a class="ext hide-sm" href="https://github.com/gbudjeakp/burstgrid/blob/main/CHANGELOG.md">Changelog</a>
+  <a class="ext" href="https://github.com/gbudjeakp/burstgrid">GitHub</a>
+</header>
+<div class="overlay" id="overlay"></div>
+
+<div class="layout">
+<nav class="sidebar" id="sidebar" aria-label="Documentation">
+  <h4>Introduction</h4>
+  <a href="#overview">Overview</a>
+  <a href="#fit">Is it right for you?</a>
+  <a href="#how-it-works">How it works</a>
+  <h4>Getting started</h4>
+  <a href="#quick-start">Quick start</a>
+  <a href="#workflows">Using it in workflows</a>
+  <a href="#configuration">Configuration</a>
+  <h4>Guides</h4>
+  <a href="#caching">Caching and your own tools</a>
+  <a href="#aws-access">AWS access for jobs</a>
+  <a href="#orgs-quota">Org runners and API quota</a>
+  <a href="#sizing">Job sizes and packing</a>
+  <a href="#custom-images">Custom images</a>
+  <a href="#gpu">GPU jobs</a>
+  <h4>Operations</h4>
+  <a href="#config-spot">Spot interruptions</a>
+  <a href="#config-scheduler-ha">Scheduler availability</a>
+  <a href="#scaling">Scaling and warm capacity</a>
+  <a href="#backends">Queue and state backends</a>
+  <a href="#config-scheduler-down">Monitoring</a>
+</nav>
+
+<main id="content">
+<article id="top">
+
+<h1>BurstGrid</h1>
+<p class="lede">Self-hosted GitHub Actions runners on Firecracker microVMs. Each job boots into its own kernel on EC2 bare metal you control, and is destroyed when it finishes.</p>
+<p>A scheduler receives <code>workflow_job</code> webhooks and pushes each job to a worker over a persistent connection. The worker boots a microVM sized to the job, registers an ephemeral runner inside it, and discards the VM afterwards. Nothing is shared between jobs.</p>
+<div class="note warn"><p><strong>Beta.</strong> Core APIs are stable, but the config schema may change between minor versions.</p></div>
+
+<h2 id="overview">Overview</h2>
+<ul>
+  <li><strong>Isolation:</strong> a separate kernel, disk and Docker daemon per job. Docker-in-Docker works inside the VM.</li>
+  <li><strong>Boot time:</strong> about 150 ms for a cold microVM, a few milliseconds when restored from a warm snapshot.</li>
+  <li><strong>Cost model:</strong> a fixed pool of bare-metal hosts (spot by default) packed with many VMs, instead of one EC2 instance per job.</li>
+  <li><strong>Architectures:</strong> ARM64 (Graviton metal) and x86_64 metal, in separate fleets.</li>
+  <li><strong>Try it locally:</strong> <code>BURSTGRID_MODE=simulate</code> runs the whole scheduler and worker loop on any machine, with no EC2 or KVM.</li>
+</ul>
+
+<h2 id="fit">Is it right for you?</h2>
+<p><strong>A good fit</strong> if you run 20 or more jobs at once for much of the day, need kernel-level isolation per job (SOC 2, HIPAA), have short and frequent jobs where a 60 to 90 second EC2 cold start dominates, or mix CPU and GPU pipelines.</p>
+<p><strong>Not a good fit</strong> for spiky or low-volume load (under about 50 jobs a day), since bare-metal hosts have a fixed floor cost. If you already run Kubernetes, <a href="https://github.com/actions/actions-runner-controller">Actions Runner Controller</a> is simpler. Windows runners are not supported.</p>
+
+<h2 id="how-it-works">How it works</h2>
+<ol>
+  <li><strong>Webhook.</strong> GitHub sends a signed <code>workflow_job</code> event. The scheduler checks the HMAC signature, then queues the job. If the queue is full it returns 503 and GitHub retries for up to 72 hours.</li>
+  <li><strong>Token.</strong> The scheduler uses your GitHub App to mint a one-time runner registration token. After five consecutive GitHub API failures a circuit breaker opens until the API recovers.</li>
+  <li><strong>Dispatch.</strong> The router matches the job's size label against every connected worker's free vCPU and memory, then pushes the assignment over the worker's open SSE connection. Typical latency is under 5 ms.</li>
+  <li><strong>Boot.</strong> The worker boots a Firecracker microVM. Runner and cache secrets are delivered through Firecracker MMDS, so they never appear in the guest's <code>/proc/cmdline</code>. Inside, <code>vm-init.sh</code> registers an ephemeral runner and runs the job. When it exits the VM and its disk are thrown away.</li>
+</ol>
+
+<h2 id="quick-start">Quick start</h2>
+<p>You need the <code>aws</code> CLI and <code>terraform</code>. Pass a domain and a Route 53 zone so Terraform can create the HTTPS certificate and DNS record, or use <code>--allow-http</code> for a trial.</p>
+<pre><code>npx burstgrid up --region us-west-2 --domain hooks.example.com --zone-id Z0123456789</code></pre>
+<p><code>up</code> runs the steps below in order. Add <code>--build-images</code> if the rootfs and kernel are not in S3 yet, <code>--bake-ami</code> for faster worker boot, and <code>--arch arm64|x86_64|both</code> to choose architectures. You can also run the steps yourself:</p>
+<ol class="steps">
+  <li>
+    <p><strong>Create a GitHub App.</strong> Set the webhook URL to <code>https://your-scheduler/webhook/github</code> and generate a secret. Grant <em>Administration: read &amp; write</em> and <em>Actions: read</em>, subscribe to <code>workflow_job</code>, and install it on your org. Store the private key as <code>/burstgrid/github-app-private-key</code> in SSM, or use a personal access token (<code>/burstgrid/github-token</code>) for single-repo tests.</p>
+  </li>
+  <li>
+    <p><strong>Set up.</strong> Detects your VPC, subnet and AMI, generates the webhook and worker secrets in SSM, and writes <code>terraform.tfvars</code>.</p>
+    <pre><code>npx burstgrid setup</code></pre>
+  </li>
+  <li>
+    <p><strong>Build images.</strong> Needs Docker. Use an ARM64 host for ARM64 images. <code>burstgrid up --build-images</code> does this for you.</p>
+    <pre><code>./scripts/build-rootfs.sh rootfs/template/Dockerfile /tmp/rootfs-arm64.img 4G arm64 --compress
+aws s3 cp /tmp/rootfs-arm64.img.gz s3://&lt;bucket&gt;/rootfs-arm64.img.gz
+curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/aarch64/vmlinux-6.1.102 -o vmlinux-aarch64
+aws s3 cp vmlinux-aarch64 s3://&lt;bucket&gt;/vmlinux-aarch64</code></pre>
+    <p>For Docker-in-Docker jobs use <code>rootfs/ubuntu-docker/Dockerfile</code> with a 16G image. For x86, build with <code>amd64</code> and use the <code>x86_64</code> kernel.</p>
+  </li>
+  <li>
+    <p><strong>Deploy and link.</strong> <code>deploy</code> builds, uploads to S3 and runs <code>terraform apply</code>. <code>init</code> writes the new launch template IDs into <code>burstgrid.config.yaml</code>, which the autoscaler needs before it can launch workers.</p>
+    <pre><code>npx burstgrid deploy
+npx burstgrid init
+npx burstgrid doctor   # preflight checks</code></pre>
+  </li>
+</ol>
+<p>Request a vCPU quota increase for <em>Running On-Demand Standard</em> and <em>Standard Spot</em> instances first. A <code>c6g.metal</code> worker uses 64 vCPUs and default limits are often 32 to 64.</p>
+
+<h3>Try it without AWS</h3>
+<pre><code>BURSTGRID_MODE=simulate
+BURSTGRID_WEBHOOK_SECRET=dev-secret
+BURSTGRID_WORKER_TOKEN=dev-token
+GITHUB_TOKEN=ghp_xxx
+
+npx burstgrid scheduler   # terminal 1
+npx burstgrid worker      # terminal 2</code></pre>
+<p>Simulate mode runs the real webhook, queue, router and dispatch path, with jobs executing in child processes. <code>make dev-aws</code> goes one step further and runs against the Floci AWS emulator.</p>
+
+<h2 id="workflows">Using it in workflows</h2>
+<p>Add <code>self-hosted</code> and a <code>burstgrid:size=</code> label. The scheduler reads the labels and picks the fleet.</p>
+<pre><code><span class="file">.github/workflows/ci.yml</span>jobs:
+  test:
+    runs-on: [self-hosted, linux, burstgrid:size=large]
+    steps:
+      - uses: actions/checkout@v4
+      - run: pnpm test
+
+  train:
+    runs-on: [self-hosted, linux, gpu, burstgrid:size=4xlarge]
+    steps:
+      - run: python train.py</code></pre>
+<p>Other labels: <code>burstgrid:family=compute|general|memory</code> for memory per vCPU, <code>burstgrid:image=&lt;name&gt;</code> for a custom image, and an architecture label to target x86 or ARM fleets.</p>
+
+<h2 id="configuration">Configuration</h2>
+<p>Config lives in <code>burstgrid.config.yaml</code> (or <code>BURSTGRID_CONFIG</code>). Every key is camelCase and also settable by environment variable, with env taking precedence. <code>npx burstgrid env</code> lists everything with current values and secrets masked. Run <code>npx burstgrid doctor</code> before a real rollout.</p>
+<p>Authentication fails closed: the scheduler will not start without <code>BURSTGRID_WEBHOOK_SECRET</code> and <code>BURSTGRID_WORKER_TOKEN</code> (24+ characters). <code>BURSTGRID_INSECURE_DEV=true</code> relaxes this for local work and is ignored when <code>NODE_ENV=production</code>.</p>
+
+<h3>Scheduler</h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Variable</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>GITHUB_APP_ID</code> + <code>GITHUB_PRIVATE_KEY_PATH</code></td><td>Required unless using a token. GitHub App credentials. Use <code>GITHUB_PRIVATE_KEY</code> to pass the PEM text directly.</td></tr>
+<tr><td><code>GITHUB_TOKEN</code></td><td>Personal access token alternative, for single-repo tests.</td></tr>
+<tr><td><code>BURSTGRID_WEBHOOK_SECRET</code></td><td>Validates the webhook HMAC.</td></tr>
+<tr><td><code>BURSTGRID_WORKER_TOKEN</code></td><td>Shared bearer token for worker routes. Set on scheduler and workers.</td></tr>
+<tr><td><code>BURSTGRID_RUNNER_SCOPE</code></td><td><code>repo</code> (default) or <code>org</code>. See <a href="#orgs-quota">Org runners</a>.</td></tr>
+<tr><td><code>BURSTGRID_FLEETS</code></td><td>Fleet JSON. Terraform renders it. For manual setups prefer <code>autoscaler.fleets</code> in YAML.</td></tr>
+<tr><td><code>BURSTGRID_SPOT_QUEUE_URL</code></td><td>SQS queue of EC2 spot interruption warnings. Set by Terraform.</td></tr>
+<tr><td><code>BURSTGRID_ADDR</code> / <code>BURSTGRID_PORT</code></td><td>Bind address and port. Defaults <code>0.0.0.0</code> and <code>8080</code>.</td></tr>
+<tr><td><code>BURSTGRID_MAX_QUEUE_DEPTH</code></td><td>Queue limit before the webhook returns 503 so GitHub retries.</td></tr>
+<tr><td><code>BURSTGRID_WATCHED_REPOS</code></td><td>Comma-separated <code>owner/repo</code> list the reconciler polls for jobs whose webhook was missed.</td></tr>
+<tr><td><code>BURSTGRID_RECONCILE_INTERVAL_MS</code></td><td>Reconciler interval. Default 120 s.</td></tr>
+<tr><td><code>BURSTGRID_AUTOSCALER</code></td><td><code>true</code> or <code>false</code>, overrides <code>autoscaler.enabled</code>.</td></tr>
+<tr><td><code>BURSTGRID_REPO_CONCURRENCY</code></td><td>Default per-repo concurrency cap. Jobs over the cap stay queued.</td></tr>
+</tbody></table></div>
+
+<h3>Worker</h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Variable</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>BURSTGRID_SCHEDULER_URL</code></td><td>Required. Where the worker registers.</td></tr>
+<tr><td><code>BURSTGRID_MODE</code></td><td><code>firecracker</code> (default), <code>process</code> for GPU or bare-metal jobs, or <code>simulate</code> for local dev.</td></tr>
+<tr><td><code>BURSTGRID_SLOTS</code></td><td>Concurrent jobs per host. Terraform sets it from the fleet.</td></tr>
+<tr><td><code>BURSTGRID_VCPUS</code> / <code>BURSTGRID_MEMORY_MIB</code></td><td>Advertised capacity. Defaults to the host's.</td></tr>
+<tr><td><code>BURSTGRID_CAPABILITIES</code></td><td>Labels the worker serves, such as <code>linux,arm64,docker,gpu</code>. Auto-detected by default.</td></tr>
+<tr><td><code>BURSTGRID_VM_IMAGE</code> / <code>BURSTGRID_KERNEL</code></td><td>Required in Firecracker mode. Rootfs image and kernel paths.</td></tr>
+<tr><td><code>BURSTGRID_IMAGE_DIR</code></td><td>Directory searched for <code>burstgrid:image=&lt;name&gt;</code>.</td></tr>
+<tr><td><code>BURSTGRID_SECRET_DELIVERY</code></td><td><code>mmds</code> (default) keeps tokens out of the guest cmdline. <code>cmdline</code> is only for old images.</td></tr>
+<tr><td><code>BURSTGRID_USE_JAILER</code></td><td>Run Firecracker through the jailer (chroot plus uid/gid drop).</td></tr>
+<tr><td><code>BURSTGRID_SNAPSHOT_POOL_SIZE</code></td><td>Pre-booted snapshot VMs per worker. See <a href="#scaling">Scaling</a>.</td></tr>
+<tr><td><code>BURSTGRID_RUNNER_PATH</code></td><td>Runner script for process mode. Default <code>./run.sh</code>.</td></tr>
+<tr><td><code>BURSTGRID_SSH_PUBLIC_KEY</code></td><td>Debug SSH key for guests that have <code>sshd</code>. No host port is opened.</td></tr>
+<tr><td><code>BURSTGRID_HEALTH_PORT</code></td><td>Health endpoint. Default 9090.</td></tr>
+<tr><td><code>BURSTGRID_S3_CACHE_BUCKET</code> / <code>_REGION</code></td><td>Built-in S3 Actions cache. See <a href="#caching">Caching</a>.</td></tr>
+<tr><td><code>BURSTGRID_CACHE_RESULTS_URL</code></td><td>External cache v2 server. See <a href="#caching">Caching</a>.</td></tr>
+<tr><td><code>BURSTGRID_GUEST_ENV</code></td><td>JSON of extra env vars for job code. See <a href="#caching">Caching</a>.</td></tr>
+<tr><td><code>BURSTGRID_REGISTRY_MIRROR</code></td><td>Docker registry mirror for guests.</td></tr>
+<tr><td><code>BURSTGRID_DNS_SERVERS</code></td><td>Comma-separated resolvers for guests. Default <code>8.8.8.8,8.8.4.4</code>.</td></tr>
+<tr><td><code>BURSTGRID_GUEST_ROLE_ARN</code></td><td>Role that gives jobs AWS credentials. See <a href="#aws-access">AWS access</a>.</td></tr>
+</tbody></table></div>
+
+<h3>Shared</h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Variable</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>BURSTGRID_CONFIG</code></td><td>Path to the config file. Default <code>burstgrid.config.yaml</code>.</td></tr>
+<tr><td><code>OTEL_EXPORTER_OTLP_ENDPOINT</code></td><td>Enables OpenTelemetry metrics, traces and logs, including per-VM CPU and memory.</td></tr>
+<tr><td><code>BURSTGRID_REDIS_URL</code></td><td>Redis queue and worker registry. See <a href="#backends">Backends</a>.</td></tr>
+<tr><td><code>BURSTGRID_SQS_QUEUE_URL</code> / <code>_REGION</code></td><td>SQS job queue. Not the spot queue.</td></tr>
+<tr><td><code>BURSTGRID_DYNAMODB_TABLE</code> / <code>_REGION</code></td><td>Job event history and webhook de-duplication.</td></tr>
+<tr><td><code>BURSTGRID_S3_BUCKET</code></td><td>Artifact bucket used by <code>build</code>, <code>deploy</code> and <code>bake-ami</code>.</td></tr>
+</tbody></table></div>
+
+<h2 id="caching">Caching and your own tools</h2>
+<p>BurstGrid does not force a cache on you. Pick what you already run.</p>
+
+<h3 id="config-cache">Built-in Actions cache (S3)</h3>
+<p>Set a bucket and <code>actions/cache</code> works in every job with no workflow changes.</p>
+<pre><code>BURSTGRID_S3_CACHE_BUCKET=my-cache-bucket
+BURSTGRID_S3_CACHE_REGION=us-west-2</code></pre>
+<p>Each job's VM gets a token scoped to its repository, never the worker's own token, and cache keys are namespaced by repository. This implements the legacy v1 cache protocol, so entries are shared between branches of the same repo.</p>
+
+<h3>Cache API v2 and per-branch scoping</h3>
+<p>For <code>actions/cache</code> v4 and BuildKit <code>type=gha</code>, point BurstGrid at any cache API v2 server, such as <a href="https://gha-cache-server.falcondev.io">falcondev's gha-cache-server</a>:</p>
+<pre><code>BURSTGRID_CACHE_RESULTS_URL=http://cache.internal:3000/   # trailing slash required</code></pre>
+<p>The stock runner overwrites <code>ACTIONS_RESULTS_URL</code> on every job, so when this is set the VM patches the runner binary at boot to keep your URL and disables runner auto-update. The server then sees the real GitHub job token and can scope caches by branch, the way GitHub's own cache does. If the patch does not apply, the VM logs a warning and falls back to GitHub's cache.</p>
+<p>The server must proxy artifact traffic to GitHub, which falcondev's does by default, and must be reachable from the VM network. This is not supported in <code>process</code> mode.</p>
+
+<h3>Any other cache or tool</h3>
+<p><code>worker.guestEnv</code> sets environment variables for job code in every VM, so any tool that reads its cache location from the environment works without BurstGrid knowing about it. Values can span lines.</p>
+<pre><code><span class="file">burstgrid.config.yaml</span>worker:
+  guestEnv:
+    NIX_CONFIG: |
+      extra-substituters = https://niks3.example.com
+      extra-trusted-public-keys = niks3.example.com-1:BASE64KEY=
+    GOPROXY: http://goproxy.internal:3000</code></pre>
+<p>The same works as <code>BURSTGRID_GUEST_ENV='{"GOPROXY":"http://goproxy.internal:3000"}'</code>. Job code can read these values, so do not put secrets in them. For private S3 caches, use <a href="#aws-access">AWS access for jobs</a>.</p>
+
+<h3>Docker pulls and DNS</h3>
+<p><code>BURSTGRID_REGISTRY_MIRROR</code> points the guest Docker daemon at any registry mirror. <code>deploy/cache-services/docker-compose.yml</code> is an optional Docker Hub mirror backed by S3 and Redis; swap in whatever registry you already use.</p>
+<p>Guests resolve names through <code>8.8.8.8</code> by default. To reach internal endpoints, set <code>BURSTGRID_DNS_SERVERS</code> to your VPC resolver, which is the VPC CIDR base plus 2 (for example <code>10.0.0.2</code>).</p>
+
+<h2 id="aws-access">AWS access for jobs</h2>
+<p>Inside a microVM, <code>169.254.169.254</code> is Firecracker's metadata service, not EC2's, so the host's instance profile is not reachable. Instead the worker can hand each job short-lived credentials for a role you choose, using the ECS container credentials protocol that AWS SDKs and the CLI already support.</p>
+<p>With Terraform, list the policies the job role should have:</p>
+<pre><code>guest_aws_policy_arns = ["arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"]</code></pre>
+<p>This creates a role that only the worker role can assume, lets the worker assume it, and sets <code>BURSTGRID_GUEST_ROLE_ARN</code>. Without Terraform, create the role yourself, let the worker's instance role call <code>sts:AssumeRole</code> on it, and set the variable.</p>
+<ul>
+  <li>Credentials are per repository (session name <code>burstgrid-&lt;repo&gt;</code>), refreshed before expiry, and authenticated with a per-repo token.</li>
+  <li>Containers started inside a job do not inherit the credential environment variables.</li>
+</ul>
+
+<h2 id="orgs-quota">Org runners and API quota</h2>
+<p>By default runners register per repository. Set <code>scheduler.runnerScope: org</code> (or <code>BURSTGRID_RUNNER_SCOPE=org</code>) to register at the organization level, so any repo your runner group allows can use the fleet. The App needs the organization permission <em>Self-hosted runners: read &amp; write</em>. You can override the scope per org under <code>orgs.&lt;org&gt;</code>.</p>
+<p>Each GitHub App has its own 15,000 requests an hour. To raise that ceiling, install more Apps on the same org and list them. API calls go to the App with the most quota left, and a rate-limited App is skipped until it resets.</p>
+<pre><code><span class="file">burstgrid.config.yaml</span>orgs:
+  acme:
+    appId: 111111
+    privateKeyEnv: GITHUB_APP_1_KEY
+    runnerScope: org
+    extraApps:
+      - { appId: 222222, privateKeyEnv: GITHUB_APP_2_KEY }
+      - { appId: 333333, privateKeyEnv: GITHUB_APP_3_KEY }</code></pre>
+<p>Use <code>scheduler.extraApps</code> to do the same for owners without their own entry.</p>
+
+<h2 id="sizing">Job sizes and packing</h2>
+<p><code>burstgrid:size=</code> sets the vCPU tier and <code>burstgrid:family=</code> multiplies memory: <code>compute</code> 0.5×, <code>general</code> 1× (default), <code>memory</code> 2×.</p>
+<div class="table-wrap" id="config-shape-matrix"><table>
+<thead><tr><th>Size</th><th class="num">vCPU</th><th class="num">compute</th><th class="num">general</th><th class="num">memory</th></tr></thead>
+<tbody>
+<tr><td>small</td><td class="num">1</td><td class="num">0.5 GiB</td><td class="num">1 GiB</td><td class="num">2 GiB</td></tr>
+<tr><td>medium</td><td class="num">2</td><td class="num">1 GiB</td><td class="num">2 GiB</td><td class="num">4 GiB</td></tr>
+<tr><td>large</td><td class="num">4</td><td class="num">2 GiB</td><td class="num">4 GiB</td><td class="num">8 GiB</td></tr>
+<tr><td>xlarge</td><td class="num">8</td><td class="num">4 GiB</td><td class="num">8 GiB</td><td class="num">16 GiB</td></tr>
+<tr><td>2xlarge</td><td class="num">16</td><td class="num">16 GiB</td><td class="num">32 GiB</td><td class="num">64 GiB</td></tr>
+<tr><td>4xlarge</td><td class="num">32</td><td class="num">32 GiB</td><td class="num">64 GiB</td><td class="num">128 GiB</td></tr>
+<tr><td>8xlarge</td><td class="num">64</td><td class="num">64 GiB</td><td class="num">128 GiB</td><td class="num">256 GiB</td></tr>
+</tbody></table></div>
+<p>Jobs are placed by two-dimensional (vCPU and memory) best fit, largest first, and a job that has waited too long can reserve a host to drain. The autoscaler simulates the same placement, so it launches for memory pressure and fragmentation, not just total vCPU.</p>
+
+<h3>Big jobs need bigger hosts</h3>
+<p>Replay your own job-size mix before choosing hosts: <code>pnpm bench:pack --histogram mix.json</code>. For a memory-heavy sample (<code>scripts/pack-heavy.json</code>, 40 jobs a minute for 4 hours), <code>c6g.metal</code> could not place 275 jobs that need 128 GiB, because only 126 GiB is usable.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Host</th><th class="num">vCPU / GiB</th><th class="num">Unplaceable</th><th class="num">Peak hosts</th><th class="num">Cost (4 h)</th></tr></thead>
+<tbody>
+<tr><td>c6g.metal</td><td class="num">64 / 126</td><td class="num">275</td><td class="num">68</td><td class="num">$568</td></tr>
+<tr><td>m6g.metal</td><td class="num">64 / 254</td><td class="num">0</td><td class="num">87</td><td class="num">$809</td></tr>
+<tr><td>m5.metal (x86)</td><td class="num">96 / 382</td><td class="num">0</td><td class="num">56</td><td class="num">$1,006</td></tr>
+<tr><td>r6g.metal</td><td class="num">64 / 510</td><td class="num">0</td><td class="num">85</td><td class="num">$1,043</td></tr>
+</tbody></table></div>
+<p>The mix and prices are illustrative. Keep a <code>c6g.metal</code> fleet for small jobs and add a heavy fleet on a larger host:</p>
+<pre><code><span class="file">burstgrid.config.yaml</span>autoscaler:
+  fleets:
+    - name: heavy
+      sizeTag: "burstgrid:size=4xlarge"
+      instanceTypes: [m6g.metal]       # tried in order on capacity errors
+      instanceVcpus: 64
+      instanceMemoryMiB: 260096
+      launchTemplateId: lt-...
+      subnetIds: [subnet-...]
+      slotsPerWorker: 8
+      capacityType: spot</code></pre>
+<p>Fleets also take <code>arch</code> (<code>arm64</code> or <code>x86_64</code>) so jobs only trigger fleets that can run them. List several <code>instanceTypes</code> of the same shape to ride out spot capacity shortages.</p>
+
+<h2 id="custom-images">Custom images</h2>
+<p>Every rootfs is built from a Dockerfile you own. Copy <code>rootfs/template/Dockerfile</code>, keep the sections you need, and add your tools. The runner binary is required.</p>
+<pre><code>npx burstgrid build rootfs/my-image/Dockerfile --size 4G --push</code></pre>
+<p>This runs <code>docker export</code> and <code>mkfs.ext4</code> to produce a bootable image, injects <code>vm-init.sh</code> as PID 1, and uploads it to S3 with <code>--push</code>. Pull it onto your workers, then register it by name:</p>
+<pre><code><span class="file">burstgrid.config.yaml</span>worker:
+  images:
+    - name: my-image
+      path: /opt/images/my-image.img
+      description: "Ubuntu 22.04 + Python 3 + pytest"</code></pre>
+<pre><code>runs-on: [self-hosted, burstgrid:image=my-image]</code></pre>
+
+<h2 id="gpu">GPU jobs</h2>
+<p>Firecracker has no GPU passthrough, so GPU jobs run directly on dedicated GPU instances (<code>BURSTGRID_MODE=process</code>) with no microVM. Pre-bake an AMI with your CUDA stack, register it, and add a fleet:</p>
+<pre><code><span class="file">burstgrid.config.yaml</span>gpuAmis:
+  - name: my-gpu-profile
+    amiId: ami-xxxxxxxxxxxxxxxxx
+    region: us-east-1
+    instanceFamilies: [g4dn, g5, p3]
+    dockerEnabled: true
+
+autoscaler:
+  fleets:
+    - name: gpu-ai
+      sizeTag: burstgrid:gpu
+      launchTemplateId: lt-gpu-base
+      gpuAmiId: ami-0d3e4f5a6b7c8d9e0
+      instanceType: g4dn.xlarge
+      capacityType: spot
+      maxWorkers: 5
+      slotsPerWorker: 1
+      subnetIds: [subnet-gpu-az1]</code></pre>
+<p>Target it with <code>runs-on: [self-hosted, burstgrid:gpu]</code>. Config keys are camelCase; snake_case fails validation at startup.</p>
+
+<h2 id="config-spot">Spot interruptions</h2>
+<p>The scheduler reads EC2 spot events from SQS and reacts to two signals. A rebalance recommendation cordons the worker (no new jobs, running jobs untouched) and asks the autoscaler for replacement capacity straight away. A two-minute interruption notice requeues the jobs still running there.</p>
+<p>BurstGrid does not checkpoint a running step, so interrupted jobs rerun from the workflow's last durable boundary. Keep reruns cheap with <code>actions/cache</code>, artifacts between phases, and smaller dependent jobs. To limit the blast radius of one host, set <code>scheduler.maxActiveJobsPerWorker</code> and <code>maxPackUtilization</code>, and put critical work in a fleet with <code>capacityType: on-demand</code>.</p>
+
+<h2 id="config-scheduler-ha">Scheduler availability</h2>
+<p>The scheduler always runs behind a public ALB (webhook path only, GitHub's IP ranges only, HTTPS) and a self-healing Auto Scaling group across two or more AZs. Workers reach it privately through an internal ALB that only the worker security group can use. Deploys launch the replacement, wait for it to pass the health check, then drain the old one.</p>
+<pre><code>scheduler_subnet_ids  = ["subnet-aaaa", "subnet-bbbb"]   # public, 2+ AZs
+scheduler_domain_name = "hooks.example.com"
+route53_zone_id       = "Z0123456789"</code></pre>
+<p>Queue and worker state are in memory unless you add a backend. Use Redis or SQS (below) if you want queued jobs to survive a scheduler restart.</p>
+
+<h2 id="scaling">Scaling and warm capacity</h2>
+<ul>
+  <li><strong>Fleet ceiling.</strong> <code>maxWorkers</code> caps a fleet. Leave it unset for an automatic ceiling that follows demand and stops at your account's vCPU or spot quota, learned from launch errors and retried every 30 minutes.</li>
+  <li><strong>Scale-down.</strong> Idle workers terminate after 300 s. One warm standby per fleet is kept by default. Set <code>scaleDownAfterIdleSec: 0</code> on a fleet to scale to zero.</li>
+  <li><strong>Snapshot pool.</strong> <code>BURSTGRID_SNAPSHOT_POOL_SIZE=4</code> keeps pre-booted microVM snapshots on each worker, so a job starts from a restore in a few milliseconds instead of a 150 ms cold boot. The pool refills in the background.</li>
+  <li><strong>Per-repo limits.</strong> Cap concurrency per repo. Jobs over the cap queue rather than drop.
+<pre><code>scheduler:
+  concurrencyLimits:
+    myorg/*: 20
+    myorg/monorepo: 5</code></pre></li>
+</ul>
+
+<h2 id="backends">Queue and state backends</h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Backend</th><th>Use it for</th></tr></thead>
+<tbody>
+<tr><td><code>BURSTGRID_REDIS_URL</code></td><td>Durable queue and worker registry. Needed for more than one scheduler replica or to survive restarts. Any Redis-compatible endpoint works.</td></tr>
+<tr><td><code>BURSTGRID_SQS_QUEUE_URL</code></td><td>Durable queue on AWS, no Redis to run.</td></tr>
+<tr><td><code>BURSTGRID_DYNAMODB_TABLE</code></td><td>Job event history. Drops duplicate webhook deliveries and lets running jobs survive a scheduler restart. Terraform creates the table.</td></tr>
+</tbody></table></div>
+
+<h2 id="config-scheduler-down">Monitoring</h2>
+<p>Set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> for metrics, traces and logs, including microVM console output and per-VM CPU and memory. The bundled collector (<code>deploy/otel-collector/collector.yaml</code>) is off by default because it needs exporter credentials. Store them as a multi-line SSM SecureString and enable it:</p>
+<pre><code>aws ssm put-parameter --name /burstgrid/otel-collector-env --type SecureString \
+  --value $'GRAFANA_OTLP_ENDPOINT=...\nGRAFANA_INSTANCE_ID=123\nGRAFANA_API_KEY=...'
+
+otel_collector_enabled = true   # terraform.tfvars</code></pre>
+<p><code>deploy/grafana/alerts.yaml</code> has ready-made alerts. Most describe symptoms such as a backed-up queue or no capable workers, which assume the scheduler is alive. Two watch the scheduler itself: <code>BurstGridSchedulerDown</code> fires when a core gauge goes absent, since a dead process emits nothing, and a second alert covers a scheduler that is up but stuck.</p>
+
+<div class="pager"><span>BurstGrid is open source under the MIT license.</span> <a href="https://github.com/gbudjeakp/burstgrid/issues">Report an issue</a></div>
+</article>
+</main>
 </div>
 
 <script>
-  (function () {
-    // Collapsible sidebar groups
-    document.querySelectorAll('[data-group]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        btn.closest('.sidebar-group').classList.toggle('collapsed');
+(function () {
+  var body = document.body;
+  var btn = document.getElementById('menuBtn');
+  function setNav(open) {
+    body.classList.toggle('nav-open', open);
+    btn.setAttribute('aria-expanded', String(open));
+    btn.setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
+  }
+  btn.addEventListener('click', function () { setNav(!body.classList.contains('nav-open')); });
+  document.getElementById('overlay').addEventListener('click', function () { setNav(false); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') setNav(false); });
+  document.querySelectorAll('.sidebar a').forEach(function (a) { a.addEventListener('click', function () { setNav(false); }); });
+
+  // Heading anchors
+  document.querySelectorAll('h2[id], h3[id]').forEach(function (h) {
+    var a = document.createElement('a');
+    a.className = 'anchor'; a.href = '#' + h.id; a.setAttribute('aria-label', 'Link to this section'); a.textContent = '#';
+    h.appendChild(a);
+  });
+
+  // Copy buttons
+  document.querySelectorAll('pre').forEach(function (pre) {
+    var b = document.createElement('button');
+    b.className = 'copy'; b.type = 'button'; b.textContent = 'Copy';
+    b.addEventListener('click', function () {
+      var code = pre.querySelector('code');
+      var clone = code.cloneNode(true);
+      clone.querySelectorAll('.file').forEach(function (n) { n.remove(); });
+      navigator.clipboard.writeText(clone.textContent).then(function () {
+        b.textContent = 'Copied';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1500);
       });
     });
+    pre.appendChild(b);
+  });
 
-    // Sidebar mobile drawer
-    const sidebar = document.getElementById('sidebar');
-    const overlay = document.getElementById('sidebarOverlay');
-    const menuBtn = document.getElementById('navMenuBtn');
-
-    function openSidebar() {
-      sidebar.classList.add('open');
-      overlay.classList.add('active');
-      menuBtn.setAttribute('aria-expanded', 'true');
-      document.body.style.overflow = 'hidden';
-    }
-    function closeSidebar() {
-      sidebar.classList.remove('open');
-      overlay.classList.remove('active');
-      menuBtn.setAttribute('aria-expanded', 'false');
-      document.body.style.overflow = '';
-    }
-    menuBtn.addEventListener('click', openSidebar);
-    overlay.addEventListener('click', closeSidebar);
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSidebar(); });
-    sidebar.querySelectorAll('.sidebar-link[href^="#"]').forEach((link) => {
-      link.addEventListener('click', closeSidebar);
-    });
-
-    // Active link tracking
-    const links = document.querySelectorAll('.sidebar-link[href^="#"]');
-    function update() {
-      let active = '';
-      for (const link of links) {
-        const href = link.getAttribute('href');
-        if (href === '#') { if (window.scrollY < 120) { active = '#'; } continue; }
-        const el = document.getElementById(href.slice(1));
-        if (el && el.getBoundingClientRect().top <= 72) active = href;
-      }
-      for (const link of links) {
-        link.classList.toggle('active', link.getAttribute('href') === active);
-      }
-    }
-    window.addEventListener('scroll', update, { passive: true });
-    update();
-  })();
+  // Highlight the current section in the sidebar
+  var links = {};
+  document.querySelectorAll('.sidebar a').forEach(function (a) { links[a.getAttribute('href').slice(1)] = a; });
+  var sections = Object.keys(links).map(function (id) { return document.getElementById(id); }).filter(Boolean);
+  function update() {
+    var y = window.scrollY + 90, current = sections[0];
+    sections.forEach(function (s) { if (s.offsetTop <= y) current = s; });
+    Object.keys(links).forEach(function (id) { links[id].classList.toggle('active', current && current.id === id); });
+  }
+  window.addEventListener('scroll', update, { passive: true });
+  update();
+})();
 </script>
 </body>
 </html>

@@ -1,0 +1,22 @@
+# Docker Hub pull-through cache backed by S3 (+ Redis for blob lookups). Run it on a small
+# instance in the workers' VPC, then point BurstGrid at it:
+#   BURSTGRID_REGISTRY_MIRROR=http://<host>:5000
+#
+#   REGISTRY_S3_BUCKET=my-cache REGISTRY_S3_REGION=us-west-2 REGISTRY_REDIS_ADDR=redis.internal:6379 \
+#     docker compose up -d
+#
+# S3 credentials come from the instance role (s3:GetObject/PutObject/DeleteObject/ListBucket).
+# Restrict port 5000 to the workers' security group.
+services:
+  registry:
+    image: registry:2
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      REGISTRY_STORAGE: s3
+      REGISTRY_STORAGE_S3_BUCKET: ${REGISTRY_S3_BUCKET:?set REGISTRY_S3_BUCKET}
+      REGISTRY_STORAGE_S3_REGION: ${REGISTRY_S3_REGION:?set REGISTRY_S3_REGION}
+      REGISTRY_STORAGE_CACHE_BLOBDESCRIPTOR: redis
+      REGISTRY_REDIS_ADDRS: '["${REGISTRY_REDIS_ADDR:?set REGISTRY_REDIS_ADDR}"]'
+      REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io

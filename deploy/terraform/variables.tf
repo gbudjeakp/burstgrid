@@ -62,6 +62,12 @@ variable "worker_extra_environment" {
   }
 }
 
+variable "guest_aws_policy_arns" {
+  description = "Managed IAM policy ARNs for the role job code in microVMs assumes (per-repo short-lived credentials via the worker's credentials broker). Empty = jobs get no AWS credentials."
+  type        = list(string)
+  default     = []
+}
+
 variable "worker_extra_user_data" {
   description = "Shell snippet run as root on each worker after the base bootstrap and before the agent starts. Use it to wire org-specific tooling such as package/Nix cache config or CA certificates."
   type        = string

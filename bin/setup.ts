@@ -324,6 +324,13 @@ console.log(`       aws s3 cp /tmp/rootfs-arm64-ubuntu-docker.img.gz s3://${buck
 console.log('       # Download the Firecracker-compatible ARM64 kernel:');
 console.log(`       curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/aarch64/vmlinux-6.1.102 -o /tmp/vmlinux-aarch64`);
 console.log(`       aws s3 cp /tmp/vmlinux-aarch64 s3://${bucket}/vmlinux-aarch64`);
+if (x86AmiId) {
+  console.log('       # x86_64 fleets (amd64 / DinD jobs) — build on any Linux host with Docker, or use `burstgrid up --build-images --arch both`:');
+  console.log('       ./scripts/build-rootfs.sh rootfs/template/Dockerfile /tmp/rootfs-x86_64.img 4G amd64 --compress');
+  console.log(`       aws s3 cp /tmp/rootfs-x86_64.img.gz s3://${bucket}/rootfs-x86_64.img.gz`);
+  console.log(`       curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/x86_64/vmlinux-6.1.102 -o /tmp/vmlinux-x86_64`);
+  console.log(`       aws s3 cp /tmp/vmlinux-x86_64 s3://${bucket}/vmlinux-x86_64`);
+}
 console.log('');
 console.log('  3. Bake a worker AMI (recommended default — workers boot ready, no S3 download):');
 console.log('       npx burstgrid bake-ami --source-ami <stock-ubuntu-ami>');

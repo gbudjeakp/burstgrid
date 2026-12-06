@@ -7,7 +7,7 @@ import { registerSchedulerRoutes } from '../src/scheduler/server.js';
 import { AppClient, AppClientRegistry } from '../src/github/runner.js';
 import { registerWebhookRoute } from '../src/github/webhook.js';
 import { Autoscaler, type TierFleet } from '../src/fleet/autoscaler.js';
-import { loadConfig } from '../src/config/index.js';
+import { loadConfig, type AppCreds } from '../src/config/index.js';
 import { insecureDevMode, secretProblems } from '../src/config/security.js';
 import { initTelemetry, registerSchedulerObservers, recordSchedulerStart, logEvent } from '../src/telemetry/index.js';
 import { createBackends } from '../src/backends/index.js';
@@ -131,15 +131,21 @@ const ghClient = GITHUB_TOKEN
   ? AppClient.fromGitHubAppKey(Number(GITHUB_APP_ID), GITHUB_PRIVATE_KEY.replace(/\\n/g, '\n'))
   : AppClient.fromGitHubApp(Number(GITHUB_APP_ID), GITHUB_PRIVATE_KEY_PATH!);
 
+const defaultScope = cfg.scheduler?.runnerScope ?? 'repo';
+ghClient.withRunnerScope(defaultScope);
 const registry = AppClientRegistry.fromDefault(ghClient);
+const clientFromCreds = (creds: AppCreds, scope: 'repo' | 'org'): AppClient => {
+  const key = creds.privateKeyEnv ? (process.env[creds.privateKeyEnv] ?? '').replace(/\\n/g, '\n') : null;
+  const client = key
+    ? AppClient.fromGitHubAppKey(creds.appId, key)
+    : AppClient.fromGitHubApp(creds.appId, creds.privateKeyPath!);
+  return client.withRunnerScope(scope);
+};
+for (const extra of cfg.scheduler?.extraApps ?? []) registry.registerDefault(clientFromCreds(extra, defaultScope));
 for (const [org, orgCfg] of Object.entries(cfg.orgs ?? {})) {
-  const key = orgCfg.privateKeyEnv
-    ? (process.env[orgCfg.privateKeyEnv] ?? '').replace(/\\n/g, '\n')
-    : null;
-  const orgClient = key
-    ? AppClient.fromGitHubAppKey(orgCfg.appId, key)
-    : AppClient.fromGitHubApp(orgCfg.appId, orgCfg.privateKeyPath!);
-  registry.register(org, orgClient);
+  const scope = orgCfg.runnerScope ?? defaultScope;
+  registry.register(org, clientFromCreds(orgCfg, scope));
+  for (const extra of orgCfg.extraApps ?? []) registry.addApp(org, clientFromCreds(extra, scope));
 }
 
 const app = Fastify({ logger: { level: 'info' } });

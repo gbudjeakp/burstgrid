@@ -2,7 +2,7 @@
 /**
  * One-command local dev environment: starts Floci (a local AWS emulator), seeds the AWS
  * resources BurstGrid's Terraform would create in production (EC2 launch template + security
- * group, IAM role/instance profile, SSM secrets, S3 cache bucket, SQS queues, DynamoDB table,
+ * group, IAM role/instance profile + guest role, SSM secrets, S3 cache bucket, SQS queues, DynamoDB table,
  * an ALB in front of the scheduler, a CloudTrail trail), then runs the scheduler and worker
  * agent as hot-reloaded local processes (tsx watch) pointed at all of it.
  *
@@ -12,7 +12,8 @@
 import { spawn, execSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { EC2Client, DescribeSubnetsCommand, CreateSecurityGroupCommand, AuthorizeSecurityGroupIngressCommand, CreateLaunchTemplateCommand, DescribeLaunchTemplatesCommand } from '@aws-sdk/client-ec2';
-import { IAMClient, CreateRoleCommand, CreateInstanceProfileCommand, AddRoleToInstanceProfileCommand } from '@aws-sdk/client-iam';
+import { IAMClient, CreateRoleCommand, GetRoleCommand, AttachRolePolicyCommand, CreateInstanceProfileCommand, AddRoleToInstanceProfileCommand } from '@aws-sdk/client-iam';
+import { STSClient, AssumeRoleCommand } from '@aws-sdk/client-sts';
 import { SSMClient, PutParameterCommand } from '@aws-sdk/client-ssm';
 import { S3Client, CreateBucketCommand } from '@aws-sdk/client-s3';
 import { SQSClient, CreateQueueCommand } from '@aws-sdk/client-sqs';
@@ -98,6 +99,31 @@ async function seedResources() {
     RoleName: 'burstgrid-worker-role',
   })));
 
+  // Guest role — what job code in microVMs gets via the credentials broker (guest_aws_policy_arns in
+  // Terraform). The worker role is the only principal allowed to assume it.
+  const workerRole = await iam.send(new GetRoleCommand({ RoleName: 'burstgrid-worker-role' }));
+  await createIfMissing('IAM role burstgrid-guest-role', () => iam.send(new CreateRoleCommand({
+    RoleName: 'burstgrid-guest-role',
+    AssumeRolePolicyDocument: JSON.stringify({
+      Version: '2012-10-17',
+      Statement: [{ Effect: 'Allow', Principal: { AWS: workerRole.Role!.Arn }, Action: 'sts:AssumeRole' }],
+    }),
+  })));
+  await createIfAvailable('attach S3 read-only to guest role', () => iam.send(new AttachRolePolicyCommand({
+    RoleName: 'burstgrid-guest-role',
+    PolicyArn: 'arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess',
+  })));
+  const guestRoleArn = (await iam.send(new GetRoleCommand({ RoleName: 'burstgrid-guest-role' }))).Role!.Arn!;
+  // Smoke test the broker's STS call (CredentialsServer does exactly this per repo).
+  await createIfAvailable('STS AssumeRole on guest role', async () => {
+    const sts = new STSClient({ region: REGION });
+    try {
+      return await sts.send(new AssumeRoleCommand({ RoleArn: guestRoleArn, RoleSessionName: 'burstgrid-dev', DurationSeconds: 900 }));
+    } finally {
+      sts.destroy();
+    }
+  });
+
   // SSM — same param names/prefix the Terraform `secret_source = "ssm"` path reads in production.
   await createIfMissing('SSM /burstgrid/webhook-secret', () => ssm.send(new PutParameterCommand({
     Name: '/burstgrid/webhook-secret', Type: 'SecureString', Overwrite: true,
@@ -153,6 +179,7 @@ async function seedResources() {
   }
 
   // S3 / SQS / DynamoDB — the backends BurstGrid's own code talks to directly.
+  await createIfMissing('S3 bucket burstgrid-dev-registry (pull-through cache storage)', () => s3.send(new CreateBucketCommand({ Bucket: 'burstgrid-dev-registry' })));
   await createIfMissing('S3 bucket burstgrid-dev-cache', () => s3.send(new CreateBucketCommand({ Bucket: 'burstgrid-dev-cache' })));
   const jobsQueue = await createIfMissing('SQS queue burstgrid-dev-jobs', () => sqs.send(new CreateQueueCommand({ QueueName: 'burstgrid-dev-jobs' })));
   const spotQueue = await createIfMissing('SQS queue burstgrid-dev-spot-signals', () => sqs.send(new CreateQueueCommand({ QueueName: 'burstgrid-dev-spot-signals' })));
@@ -202,6 +229,7 @@ async function seedResources() {
     spotQueueUrl: spotQueue!.QueueUrl!,
     launchTemplateId: launchTemplateId!,
     subnetIds,
+    guestRoleArn,
   };
 }
 
@@ -212,7 +240,7 @@ async function main() {
   console.log('Waiting for Floci to be ready...');
   await waitForFloci();
 
-  const { sqsQueueUrl, spotQueueUrl, launchTemplateId, subnetIds } = await seedResources();
+  const { sqsQueueUrl, spotQueueUrl, launchTemplateId, subnetIds, guestRoleArn } = await seedResources();
 
   Object.assign(process.env, {
     BURSTGRID_INSECURE_DEV: 'true', // local emulator only: unsigned webhooks, no worker token, job injection
@@ -225,6 +253,7 @@ async function main() {
     GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? 'local-dev-placeholder-token',
     BURSTGRID_SCHEDULER_URL: 'http://localhost:8080',
     BURSTGRID_MODE: process.env.BURSTGRID_MODE ?? 'simulate',
+    BURSTGRID_GUEST_ROLE_ARN: guestRoleArn, // only used in firecracker mode
     // BURSTGRID_FLEETS wins over burstgrid.config.yaml's autoscaler.fleets (which ships with
     // placeholder lt-REPLACE_ME IDs for `npx burstgrid init`) — without this override the
     // autoscaler tries to launch against a launch template that doesn't exist in Floci.

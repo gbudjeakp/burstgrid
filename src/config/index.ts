@@ -40,14 +40,23 @@ const TierFleetSchema = z.object({
   capacityType: z.enum(['spot', 'on-demand']).optional(),
 }).strict();
 
-const OrgAppSchema = z.object({
+const AppCredsSchema = z.object({
   appId: z.number().int().positive(),
   privateKeyPath: z.string().optional(),
   privateKeyEnv: z.string().optional(),
 }).strict();
 
+const OrgAppSchema = AppCredsSchema.extend({
+  runnerScope: z.enum(['repo', 'org']).optional(),
+  /** More GitHub Apps installed on the same org; API calls spread across all of them (each App has its own quota). */
+  extraApps: z.array(AppCredsSchema).optional(),
+}).strict();
+
 const ConfigSchema = z.object({
   scheduler: z.object({
+    runnerScope: z.enum(['repo', 'org']).optional(),
+    /** More GitHub Apps for the default pool; API calls spread across them to multiply the quota. */
+    extraApps: z.array(AppCredsSchema).optional(),
     maxQueueDepth: z.number().int().positive().optional(),
     rateLimitMax: z.number().int().positive().optional(),
     rateLimitWindow: z.string().optional(),
@@ -68,6 +77,8 @@ const ConfigSchema = z.object({
   }).strict().optional(),
   worker: z.object({
     registryMirror: z.string().optional(),
+    dnsServers: z.array(z.string().min(1)).optional(),
+    guestEnv: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).optional(),
     images: z.array(RootfsImageSchema).optional(),
     dispatchTimeoutMs: z.number().int().positive().optional(),
     jobTimeoutMs: z.number().int().positive().optional(),
@@ -76,6 +87,12 @@ const ConfigSchema = z.object({
       region: z.string().optional(),
       keyPrefix: z.string().optional(),
     }).strict().optional(),
+    guestAws: z.object({
+      roleArn: z.string().startsWith('arn:'),
+      region: z.string().optional(),
+      durationSeconds: z.number().int().min(900).max(43200).optional(),
+    }).strict().optional(),
+    cacheResultsUrl: z.string().url().optional(),
     snapshotPool: z.object({
       size: z.number().int().positive().optional(),
       snapshotDir: z.string().optional(),
@@ -97,8 +114,18 @@ const ConfigSchema = z.object({
   }).strict().nullable().optional(),
 }).strict();
 
+export interface AppCreds {
+  appId: number;
+  privateKeyPath?: string;
+  privateKeyEnv?: string;
+}
+
 export interface BurstGridConfig {
   scheduler?: {
+    /** 'org' registers ephemeral runners at org level; requires the App to have org self-hosted-runner admin. Default: 'repo'. */
+    runnerScope?: 'repo' | 'org';
+    /** More GitHub Apps for the default pool; API calls spread across them. */
+    extraApps?: AppCreds[];
     maxQueueDepth?: number;
     rateLimitMax?: number;
     rateLimitWindow?: string;
@@ -128,6 +155,10 @@ export interface BurstGridConfig {
   };
   worker?: {
     registryMirror?: string;
+    /** Resolvers written to each guest's /etc/resolv.conf. Default: 8.8.8.8, 8.8.4.4. */
+    dnsServers?: string[];
+    /** Extra environment variables for job code in every VM, e.g. NIX_CONFIG or a cache endpoint. Visible to jobs: no secrets. */
+    guestEnv?: Record<string, string>;
     images?: RootfsImage[];
     /** Ms after dispatch before a job that never reports running is marked failed. Default: 60_000. */
     dispatchTimeoutMs?: number;
@@ -137,6 +168,13 @@ export interface BurstGridConfig {
     s3Cache?: { bucketName: string; region?: string; keyPrefix?: string };
     /** Pre-warmed Firecracker snapshot pool for ~5ms VM restore instead of ~150ms cold boot. */
     snapshotPool?: { size?: number; snapshotDir?: string };
+    /**
+     * Opt-in AWS credentials for job code in guest VMs. The worker assumes this role (it must trust the
+     * worker's instance role) and serves short-lived, per-repo credentials over the ECS credentials
+     * protocol. Guests never see the host's instance profile.
+     */
+    guestAws?: { roleArn: string; region?: string; durationSeconds?: number };
+    cacheResultsUrl?: string;
     /** How runner/cache secrets are delivered to Firecracker guests. Default: 'mmds'. */
     secretDelivery?: 'mmds' | 'cmdline';
   };
@@ -153,6 +191,10 @@ export interface BurstGridConfig {
       privateKeyPath?: string;
       /** Name of env var containing the PEM value. */
       privateKeyEnv?: string;
+      /** 'org' registers runners at org level instead of per repo. Default: inherits scheduler.runnerScope. */
+      runnerScope?: 'repo' | 'org';
+      /** More GitHub Apps on the same org; API calls spread across all of them. */
+      extraApps?: AppCreds[];
     };
   };
   backends?: {
@@ -199,7 +241,12 @@ export function loadConfig(configPath?: string): BurstGridConfig {
  *   BURSTGRID_DYNAMODB_TABLE     → backends.dynamodb.tableName
  *   BURSTGRID_DYNAMODB_REGION    → backends.dynamodb.region
  *   BURSTGRID_AUTOSCALER         → autoscaler.enabled  (true|false|1|0)
+ *   BURSTGRID_RUNNER_SCOPE       → scheduler.runnerScope (repo|org)
  *   BURSTGRID_REGISTRY_MIRROR    → worker.registryMirror
+ *   BURSTGRID_DNS_SERVERS        → worker.dnsServers (comma-separated)
+ *   BURSTGRID_GUEST_ENV          → worker.guestEnv (JSON object)
+ *   BURSTGRID_GUEST_ROLE_ARN     → worker.guestAws.roleArn
+ *   BURSTGRID_CACHE_RESULTS_URL  → worker.cacheResultsUrl
  *   BURSTGRID_S3_CACHE_BUCKET    → worker.s3Cache.bucketName
  *   BURSTGRID_S3_CACHE_REGION    → worker.s3Cache.region
  *   BURSTGRID_SNAPSHOT_POOL_SIZE → worker.snapshotPool.size
@@ -219,11 +266,26 @@ export function mergeEnvOverrides(cfg: BurstGridConfig): BurstGridConfig {
   if (e.BURSTGRID_DYNAMODB_TABLE) {
     cfg.backends = { ...cfg.backends, dynamodb: { tableName: e.BURSTGRID_DYNAMODB_TABLE, region: e.BURSTGRID_DYNAMODB_REGION } };
   }
+  if (e.BURSTGRID_RUNNER_SCOPE === 'repo' || e.BURSTGRID_RUNNER_SCOPE === 'org') {
+    cfg.scheduler = { ...cfg.scheduler, runnerScope: e.BURSTGRID_RUNNER_SCOPE };
+  }
   if (e.BURSTGRID_AUTOSCALER !== undefined) {
     cfg.autoscaler = { ...cfg.autoscaler, enabled: e.BURSTGRID_AUTOSCALER === 'true' || e.BURSTGRID_AUTOSCALER === '1' };
   }
   if (e.BURSTGRID_REGISTRY_MIRROR) {
     cfg.worker = { ...cfg.worker, registryMirror: e.BURSTGRID_REGISTRY_MIRROR };
+  }
+  if (e.BURSTGRID_GUEST_ENV) {
+    cfg.worker = { ...cfg.worker, guestEnv: JSON.parse(e.BURSTGRID_GUEST_ENV) };
+  }
+  if (e.BURSTGRID_DNS_SERVERS) {
+    cfg.worker = { ...cfg.worker, dnsServers: e.BURSTGRID_DNS_SERVERS.split(',').map(s => s.trim()).filter(Boolean) };
+  }
+  if (e.BURSTGRID_CACHE_RESULTS_URL) {
+    cfg.worker = { ...cfg.worker, cacheResultsUrl: e.BURSTGRID_CACHE_RESULTS_URL };
+  }
+  if (e.BURSTGRID_GUEST_ROLE_ARN) {
+    cfg.worker = { ...cfg.worker, guestAws: { ...cfg.worker?.guestAws, roleArn: e.BURSTGRID_GUEST_ROLE_ARN } };
   }
   if (e.BURSTGRID_S3_CACHE_BUCKET) {
     cfg.worker = {

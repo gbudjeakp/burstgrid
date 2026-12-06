@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { CacheServer } from '../cache-server.js';
+import { CacheServer, mintCacheToken } from '../cache-server.js';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
@@ -20,6 +20,9 @@ vi.mock('@aws-sdk/s3-request-presigner', () => ({
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+const REPO = 'https://github.com/acme/app';
+const GOOD_TOKEN = mintCacheToken('test-token', REPO);
+
 function makeServer(opts: { token?: string } = {}) {
   return new CacheServer({
     bucketName: 'test-bucket',
@@ -38,7 +41,7 @@ async function request(
     headers: {
       'Content-Type': 'application/json',
       ...(opts.token !== null
-        ? { Authorization: `Bearer ${opts.token ?? 'test-token'}` }
+        ? { Authorization: `Bearer ${opts.token ?? GOOD_TOKEN}` }
         : {}),
     },
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
@@ -74,6 +77,21 @@ describe('CacheServer', () => {
   it('returns 401 when token is wrong', async () => {
     const { status } = await request(server.port, 'GET', '/_apis/artifactcache/cache?keys=k&version=v', { token: 'wrong' });
     expect(status).toBe(401);
+  });
+
+  it('rejects the raw worker token (scheduler credential) as a cache token', async () => {
+    const { status } = await request(server.port, 'GET', '/_apis/artifactcache/cache?keys=k&version=v', { token: 'test-token' });
+    expect(status).toBe(401);
+  });
+
+  it('isolates cache entries per repo', async () => {
+    mockSend.mockResolvedValue({});
+    mockGetSignedUrl.mockResolvedValue('https://s3.example.com/presigned');
+    const q = '/_apis/artifactcache/cache?keys=k&version=v';
+    await request(server.port, 'GET', q);
+    await request(server.port, 'GET', q, { token: mintCacheToken('test-token', 'https://github.com/acme/other') });
+    const keys = mockSend.mock.calls.map(c => (c[0] as { input: { Key: string } }).input.Key);
+    expect(keys[0]).not.toBe(keys[1]);
   });
 
   it('GET /cache returns 204 when key is not in S3', async () => {

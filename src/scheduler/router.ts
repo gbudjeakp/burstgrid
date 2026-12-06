@@ -118,6 +118,7 @@ export class Router {
           repo: job.repo,
           runId: job.runId,
           runnerToken: job.runnerToken,
+          runnerUrl: job.runnerUrl,
           labels: job.labels,
           tier: job.tier,
           vcpus,

@@ -12,6 +12,7 @@ const uid = () => nextJobId++;
 function makeClient(jobs: Array<{ id: number; status: string; labels: string[] }> = []) {
   return {
     listJobsForRun: vi.fn().mockResolvedValue(jobs),
+    runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
     createRunnerToken: vi.fn().mockResolvedValue('tok-abc'),
   } as unknown as AppClient;
 }
@@ -99,6 +100,7 @@ describe('probeRun', () => {
     const queue = new JobQueue();
     const client = {
       listJobsForRun: vi.fn().mockRejectedValue(new Error('GitHub 503')),
+      runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
       createRunnerToken: vi.fn(),
     } as unknown as AppClient;
 
@@ -116,6 +118,7 @@ describe('probeRun', () => {
         { id: id1, status: 'queued', labels: ['self-hosted'] },
         { id: id2, status: 'queued', labels: ['self-hosted'] },
       ]),
+      runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
       createRunnerToken: vi.fn()
         .mockRejectedValueOnce(new Error('token error'))
         .mockResolvedValueOnce('tok-ok'),
@@ -132,6 +135,7 @@ describe('probeRun', () => {
     const runId = uid();
     const client = {
       listJobsForRun: vi.fn().mockResolvedValue([{ id, status: 'queued', labels: ['self-hosted'] }]),
+      runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
       createRunnerToken: vi.fn().mockResolvedValue('tok'),
     } as unknown as AppClient;
     const queue = new JobQueue();

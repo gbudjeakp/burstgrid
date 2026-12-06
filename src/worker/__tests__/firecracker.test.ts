@@ -4,6 +4,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { mintCacheToken } from '../cache-server.js';
+import { mintCredentialsToken } from '../credentials-server.js';
 import { FirecrackerVM, type VMConfig } from '../firecracker.js';
 
 // ─── Mock child_process so no real firecracker binary is needed ───────────────
@@ -121,13 +123,42 @@ describe('FirecrackerVM — legacy boot-arg secret delivery', () => {
     expect(Buffer.from(match![1], 'base64').toString()).toBe(pubkey);
   });
 
+  it('configure() gives the guest a scoped credentials token, never the worker token', async () => {
+    const vm = new FirecrackerVM({ ...BASE_CFG, vmId: VM_ID, workerToken: 'wt', guestAws: { uri: 'http://169.254.170.2/credentials', region: 'us-west-2' }, secretDelivery: 'cmdline' });
+    await (vm as unknown as { configure(): Promise<void> }).configure();
+
+    const bootArgs = (api.requests.find(r => r.path === '/boot-source')!.body as { boot_args: string }).boot_args;
+    expect(bootArgs).toContain('AWS_CREDS_URI=http://169.254.170.2/credentials');
+    expect(bootArgs).toContain(`AWS_CREDS_TOKEN=${mintCredentialsToken('wt', BASE_CFG.repoUrl)}`);
+    expect(bootArgs).toContain('AWS_REGION=us-west-2');
+  });
+
+  it('configure() passes custom DNS servers to the guest', async () => {
+    const vm = new FirecrackerVM({ ...BASE_CFG, vmId: VM_ID, dnsServers: ['10.0.0.2', '10.0.0.3'], secretDelivery: 'cmdline' });
+    await (vm as unknown as { configure(): Promise<void> }).configure();
+
+    const bootArgs = (api.requests.find(r => r.path === '/boot-source')!.body as { boot_args: string }).boot_args;
+    expect(bootArgs).toContain('DNS_SERVERS=10.0.0.2,10.0.0.3');
+  });
+
+  it('configure() encodes guestEnv so values with spaces and newlines survive the cmdline', async () => {
+    const nixConfig = 'extra-substituters = https://niks3.example.com\nextra-trusted-public-keys = k:abc=';
+    const vm = new FirecrackerVM({ ...BASE_CFG, vmId: VM_ID, guestEnv: { NIX_CONFIG: nixConfig }, secretDelivery: 'cmdline' });
+    await (vm as unknown as { configure(): Promise<void> }).configure();
+
+    const bootArgs = (api.requests.find(r => r.path === '/boot-source')!.body as { boot_args: string }).boot_args;
+    const encoded = /GUEST_ENV=(\S+)/.exec(bootArgs)![1];
+    expect(encoded).toBe(`NIX_CONFIG:${Buffer.from(nixConfig).toString('base64')}`);
+  });
+
   it('configure() injects ACTIONS_CACHE_URL when cacheServerUrl is set', async () => {
     const vm = new FirecrackerVM({ ...BASE_CFG, vmId: VM_ID, cacheServerUrl: 'http://127.0.0.1:4321/', workerToken: 'wt', secretDelivery: 'cmdline' });
     await (vm as unknown as { configure(): Promise<void> }).configure();
 
     const bootArgs = (api.requests.find(r => r.path === '/boot-source')!.body as { boot_args: string }).boot_args;
-    expect(bootArgs).toContain('ACTIONS_CACHE_URL=http://127.0.0.1:4321/');
-    expect(bootArgs).toContain('ACTIONS_RUNTIME_TOKEN=wt');
+    expect(bootArgs).toContain('ACTIONS_CACHE_URL=http://172.20.0.1:4321/');
+    expect(bootArgs).toContain(`ACTIONS_RUNTIME_TOKEN=${mintCacheToken('wt', BASE_CFG.repoUrl)}`);
+    expect(bootArgs).not.toContain('ACTIONS_RUNTIME_TOKEN=wt ');
   });
 });
 
@@ -169,7 +200,8 @@ describe('FirecrackerVM — MMDS secret delivery (default)', () => {
     expect(meta['runner-token']).toBe('tok');
     expect(meta['runner-labels']).toBe('linux');
     expect(meta['runner-repo-url']).toBe('https://github.com/acme/repo');
-    expect(meta['actions-runtime-token']).toBe('worker-secret');
+    expect(meta['actions-runtime-token']).not.toBe('worker-secret');
+    expect(meta['actions-runtime-token']).toBe(mintCacheToken('worker-secret', 'https://github.com/acme/repo'));
   });
 });
 

@@ -81,6 +81,7 @@ class CircuitBreaker {
   constructor(
     private readonly threshold = 5,
     private readonly cooldownMs = 30_000,
+    private readonly onError?: (err: unknown) => void,
   ) {}
 
   async execute<T>(fn: () => Promise<T>): Promise<T> {
@@ -90,6 +91,7 @@ class CircuitBreaker {
       this.failures = 0; // reset on success (handles half-open recovery)
       return result;
     } catch (err) {
+      this.onError?.(err);
       if (!(err instanceof CircuitOpenError)) {
         this.failures++;
         if (this.failures >= this.threshold) {
@@ -115,10 +117,15 @@ async function withRetry<T>(fn: () => Promise<T>, attempts = 3, baseMs = 500): P
   throw new Error('unreachable');
 }
 
+export type RunnerScope = 'repo' | 'org';
+
 export class AppClient {
   private readonly app: App | null;
   private readonly token: string | null;
-  private readonly breaker = new CircuitBreaker();
+  private readonly breaker = new CircuitBreaker(5, 30_000, err => this.noteError(err));
+  private scope: RunnerScope = 'repo';
+  private quotaRatio = 1;
+  private blockedUntil = 0;
 
   private constructor(app: App | null, token: string | null) {
     this.app = app;
@@ -138,6 +145,40 @@ export class AppClient {
   /** For local dev with a PAT — skips GitHub App auth entirely. */
   static fromToken(token: string): AppClient {
     return new AppClient(null, token);
+  }
+
+  private trackQuota(owner: string, headers: HeaderSource): void {
+    trackRateLimit(owner, headers);
+    const remaining = Number(header(headers, 'x-ratelimit-remaining'));
+    const limit = Number(header(headers, 'x-ratelimit-limit'));
+    if (limit > 0 && Number.isFinite(remaining)) this.quotaRatio = remaining / limit;
+  }
+
+  private noteError(err: unknown): void {
+    if (err instanceof RateLimitError) this.blockedUntil = err.resetAt * 1000;
+  }
+
+  /** Share of API quota believed left (0 while rate limited). Used to spread load across Apps. */
+  get availability(): number {
+    if (Date.now() < this.blockedUntil) return 0;
+    if (this.blockedUntil) { this.blockedUntil = 0; this.quotaRatio = 1; }
+    return this.quotaRatio;
+  }
+
+  /** 'org' registers runners at organization level so any repo in the org (per runner-group policy) can use them. */
+  withRunnerScope(scope: RunnerScope): this {
+    this.scope = scope;
+    return this;
+  }
+
+  /** URL passed to config.sh --url. */
+  runnerUrl(owner: string, repo: string): string {
+    return this.scope === 'org' ? `https://github.com/${owner}` : `https://github.com/${owner}/${repo}`;
+  }
+
+  /** REST path prefix for runner endpoints at the configured scope. */
+  private runnersBase(owner: string, repo: string): string {
+    return this.scope === 'org' ? `/orgs/${owner}/actions/runners` : `/repos/${owner}/${repo}/actions/runners`;
   }
 
   async createRunnerToken(owner: string, repo: string): Promise<string> {
@@ -171,7 +212,7 @@ export class AppClient {
           `${GITHUB_API_URL}/repos/${owner}/${repo}/actions/runs?status=${status}&per_page=50`,
           { headers: { Authorization: `Bearer ${this.token}`, 'X-GitHub-Api-Version': '2022-11-28' } },
         );
-        trackRateLimit(owner, res.headers);
+        this.trackQuota(owner, res.headers);
         if (!res.ok) throw rateLimitFromResponse(owner, res.status, res.headers) ?? new Error(`GitHub API ${res.status}: ${await res.text()}`);
         const data = await res.json() as { workflow_runs: Array<{ id: number }> };
         return data.workflow_runs;
@@ -182,7 +223,7 @@ export class AppClient {
         const { data, headers } = await octokit.request('GET /repos/{owner}/{repo}/actions/runs', {
           owner, repo, status: status as 'queued' | 'in_progress', per_page: 50,
         });
-        trackRateLimit(owner, headers);
+        this.trackQuota(owner, headers);
         return data.workflow_runs as Array<{ id: number }>;
       } catch (err) {
         throw toRateLimitError(owner, err);
@@ -206,7 +247,7 @@ export class AppClient {
         `${GITHUB_API_URL}/repos/${owner}/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
         { headers: { Authorization: `Bearer ${this.token}`, 'X-GitHub-Api-Version': '2022-11-28' } },
       );
-      trackRateLimit(owner, res.headers);
+      this.trackQuota(owner, res.headers);
       if (!res.ok) throw rateLimitFromResponse(owner, res.status, res.headers) ?? new Error(`GitHub API ${res.status}: ${await res.text()}`);
       const data = await res.json() as { jobs: Array<{ id: number; status: string; labels: string[] }> };
       return data.jobs;
@@ -217,7 +258,7 @@ export class AppClient {
       const { data, headers } = await octokit.request('GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs', {
         owner, repo, run_id: runId, filter: 'latest', per_page: 100,
       });
-      trackRateLimit(owner, headers);
+      this.trackQuota(owner, headers);
       return data.jobs as Array<{ id: number; status: string; labels: string[] }>;
     } catch (err) {
       throw toRateLimitError(owner, err);
@@ -227,10 +268,10 @@ export class AppClient {
   private async _listRunners(owner: string, repo: string): Promise<Array<{ id: number; name: string; status: string }>> {
     if (this.token) {
       const res = await fetch(
-        `${GITHUB_API_URL}/repos/${owner}/${repo}/actions/runners?per_page=100`,
+        `${GITHUB_API_URL}${this.runnersBase(owner, repo)}?per_page=100`,
         { headers: { Authorization: `Bearer ${this.token}`, 'X-GitHub-Api-Version': '2022-11-28' } },
       );
-      trackRateLimit(owner, res.headers);
+      this.trackQuota(owner, res.headers);
       if (!res.ok) throw rateLimitFromResponse(owner, res.status, res.headers) ?? new Error(`GitHub API ${res.status}: ${await res.text()}`);
       const data = await res.json() as { runners: Array<{ id: number; name: string; status: string }> };
       return data.runners;
@@ -238,8 +279,8 @@ export class AppClient {
     const installationId = await this.getInstallationId(owner);
     const octokit = await this.app!.getInstallationOctokit(installationId);
     try {
-      const { data, headers } = await octokit.request('GET /repos/{owner}/{repo}/actions/runners', { owner, repo, per_page: 100 });
-      trackRateLimit(owner, headers);
+      const { data, headers } = await octokit.request(`GET ${this.runnersBase(owner, repo)}`, { per_page: 100 });
+      this.trackQuota(owner, headers);
       return data.runners as Array<{ id: number; name: string; status: string }>;
     } catch (err) {
       throw toRateLimitError(owner, err);
@@ -249,18 +290,18 @@ export class AppClient {
   private async _deleteRunner(owner: string, repo: string, runnerId: number): Promise<void> {
     if (this.token) {
       const res = await fetch(
-        `${GITHUB_API_URL}/repos/${owner}/${repo}/actions/runners/${runnerId}`,
+        `${GITHUB_API_URL}${this.runnersBase(owner, repo)}/${runnerId}`,
         { method: 'DELETE', headers: { Authorization: `Bearer ${this.token}`, 'X-GitHub-Api-Version': '2022-11-28' } },
       );
-      trackRateLimit(owner, res.headers);
+      this.trackQuota(owner, res.headers);
       if (!res.ok && res.status !== 404) throw rateLimitFromResponse(owner, res.status, res.headers) ?? new Error(`GitHub API ${res.status}: ${await res.text()}`);
       return;
     }
     const installationId = await this.getInstallationId(owner);
     const octokit = await this.app!.getInstallationOctokit(installationId);
     try {
-      const { headers } = await octokit.request('DELETE /repos/{owner}/{repo}/actions/runners/{runner_id}', { owner, repo, runner_id: runnerId });
-      trackRateLimit(owner, headers);
+      const { headers } = await octokit.request(`DELETE ${this.runnersBase(owner, repo)}/{runner_id}`, { runner_id: runnerId });
+      this.trackQuota(owner, headers);
     } catch (err) {
       throw toRateLimitError(owner, err);
     }
@@ -274,10 +315,9 @@ export class AppClient {
     const octokit = await this.app!.getInstallationOctokit(installationId);
     try {
       const { data, headers } = await octokit.request(
-        'POST /repos/{owner}/{repo}/actions/runners/registration-token',
-        { owner, repo },
+        `POST ${this.runnersBase(owner, repo)}/registration-token`,
       );
-      trackRateLimit(owner, headers);
+      this.trackQuota(owner, headers);
       return data.token;
     } catch (err) {
       throw toRateLimitError(owner, err);
@@ -289,7 +329,7 @@ export class AppClient {
       const { data, headers } = await this.app!.octokit.request('GET /orgs/{org}/installation', {
         org: owner,
       });
-      trackRateLimit(owner, headers);
+      this.trackQuota(owner, headers);
       return data.id;
     } catch (err) {
       throw toRateLimitError(owner, err);
@@ -299,7 +339,7 @@ export class AppClient {
   private async createRunnerTokenWithPAT(owner: string, repo: string, token: string): Promise<string> {
 
     const res = await fetch(
-      `${GITHUB_API_URL}/repos/${owner}/${repo}/actions/runners/registration-token`,
+      `${GITHUB_API_URL}${this.runnersBase(owner, repo)}/registration-token`,
       {
         method: 'POST',
         headers: {
@@ -308,7 +348,7 @@ export class AppClient {
         },
       },
     );
-    trackRateLimit(owner, res.headers);
+    this.trackQuota(owner, res.headers);
     if (!res.ok) throw rateLimitFromResponse(owner, res.status, res.headers) ?? new Error(`GitHub API ${res.status}: ${await res.text()}`);
     const data = await res.json() as { token: string };
     return data.token;
@@ -317,19 +357,44 @@ export class AppClient {
 
 /** Routes GitHub API calls to per-org AppClients, falling back to a default. */
 export class AppClientRegistry {
-  private readonly clients = new Map<string, AppClient>();
+  private readonly clients = new Map<string, AppClient[]>();
+  private defaults: AppClient[];
+  private rr = 0;
 
-  constructor(private readonly defaultClient: AppClient) {}
+  constructor(defaultClient: AppClient) {
+    this.defaults = [defaultClient];
+  }
 
   static fromDefault(client: AppClient): AppClientRegistry {
     return new AppClientRegistry(client);
   }
 
+  /** Sets the client for an org, replacing any previous pool. */
   register(org: string, client: AppClient): void {
-    this.clients.set(org.toLowerCase(), client);
+    this.clients.set(org.toLowerCase(), [client]);
   }
 
+  /** Adds another GitHub App for an org. Each App has its own API quota, so calls spread across them. */
+  addApp(org: string, client: AppClient): void {
+    const key = org.toLowerCase();
+    this.clients.set(key, [...(this.clients.get(key) ?? []), client]);
+  }
+
+  /** Adds another App to the default pool used for owners without their own entry. */
+  registerDefault(client: AppClient): void {
+    this.defaults.push(client);
+  }
+
+  /** The App with the most quota left for this owner; round-robin among equals so load stays even. */
   clientFor(owner: string): AppClient {
-    return this.clients.get(owner.toLowerCase()) ?? this.defaultClient;
+    const pool = this.clients.get(owner.toLowerCase()) ?? this.defaults;
+    if (pool.length === 1) return pool[0];
+    const start = this.rr++ % pool.length;
+    let best = pool[start];
+    for (let i = 1; i < pool.length; i++) {
+      const c = pool[(start + i) % pool.length];
+      if (c.availability > best.availability) best = c;
+    }
+    return best;
   }
 }

@@ -99,6 +99,7 @@ export class Reconciler {
 
   private async reconcileRepo(owner: string, repo: string): Promise<void> {
     const client = this.ghClient.clientFor(owner);
+    if (client.availability === 0) return; // every App for this owner is rate limited; retry next tick
     const runs = await client.listActiveRuns(owner, repo);
     if (runs.length > 0) {
       logEvent('reconciler', 'info', `${owner}/${repo}: checking ${runs.length} active run(s)`);

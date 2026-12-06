@@ -23,6 +23,8 @@ export interface Job {
   tier: ExecutionTier;
   queuedAt: Date;
   runnerToken: string;
+  /** URL for config.sh --url (org URL in org-scope mode). Defaults to the repo URL. */
+  runnerUrl?: string;
   /** GitHub Actions job ID — set so we can unmarkProvisioned on runner failure. */
   githubJobId?: number;
 }
@@ -59,6 +61,8 @@ export interface JobAssignment {
   repo: string;
   runId: number;
   runnerToken: string;
+  /** URL for config.sh --url; defaults to the repo URL when absent. */
+  runnerUrl?: string;
   labels: string[];
   tier: ExecutionTier;
   vcpus: number;

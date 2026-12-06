@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+import { mintCacheToken } from './cache-server.js';
 import { FirecrackerVM, VM_BOOT_TARGET_MS, type VMConfig } from './firecracker.js';
 import type { SnapshotPool } from './snapshot-pool.js';
 import { vmSizeFromLabels, type RootfsImage } from '../types/index.js';
@@ -44,6 +45,12 @@ export interface SlotConfig {
   runnerPath?: string;
   /** Docker registry mirror URL passed to VMs as a boot arg (e.g. http://10.0.0.1:5000). */
   registryMirror?: string;
+  /** Guest AWS credentials endpoint (see CredentialsServer). */
+  guestAws?: { uri: string; region?: string };
+  cacheResultsUrl?: string;
+  /** DNS resolvers for the guest. */
+  dnsServers?: string[];
+  guestEnv?: Record<string, string>;
   /** S3 cache server URL injected as ACTIONS_CACHE_URL into VMs (e.g. http://127.0.0.1:4321/). */
   cacheServerUrl?: string;
   /** Worker token forwarded as ACTIONS_RUNTIME_TOKEN so the VM can authenticate to the cache server. */
@@ -54,6 +61,8 @@ export interface SlotConfig {
   env?: Record<string, string>;
   /** GitHub repo URL passed as RUNNER_REPO_URL to the runner script (e.g. https://github.com/owner/repo). */
   repoUrl?: string;
+  /** URL registered with config.sh --url; defaults to repoUrl. Differs in org-scope mode. */
+  runnerUrl?: string;
   /** Delivery path for runner/cache secrets. Default: 'mmds' keeps secrets out of /proc/cmdline. */
   secretDelivery?: 'mmds' | 'cmdline';
   /** Index of this slot (0-based); maps to /opt/actions-runner-<N> for credential isolation. */
@@ -95,10 +104,15 @@ export class Slot {
         runnerToken,
         runnerLabels: labels.join(','),
         registryMirror: this.cfg.registryMirror,
+        dnsServers: this.cfg.dnsServers,
+        guestEnv: this.cfg.guestEnv,
+        guestAws: this.cfg.guestAws,
+        cacheResultsUrl: this.cfg.cacheResultsUrl,
         cacheServerUrl: this.cfg.cacheServerUrl,
         workerToken: this.cfg.workerToken,
         runnerEphemeral: this.cfg.runnerEphemeral ?? true,
         repoUrl: this.cfg.repoUrl,
+        runnerUrl: this.cfg.runnerUrl,
         secretDelivery: this.cfg.secretDelivery,
         slotIndex: this.cfg.slotIndex ?? 0,
         useJailer: this.cfg.useJailer,
@@ -126,8 +140,9 @@ export class Slot {
       stdio: 'inherit',
       env: {
         ...process.env,
+        ...(this.cfg.guestEnv ?? {}),
         ...sanitizeEnv(this.cfg.env ?? {}),
-        RUNNER_REPO_URL: this.cfg.repoUrl ?? '',
+        RUNNER_REPO_URL: this.cfg.runnerUrl ?? this.cfg.repoUrl ?? '',
         RUNNER_SLOT_DIR: `/opt/actions-runner-${this.cfg.slotIndex ?? 0}`,
         // Per-slot work dir isolates _work/_actions so concurrent slots don't clobber each other
         RUNNER_WORK_DIR: `/opt/actions-runner-work-${this.cfg.slotIndex ?? 0}`,
@@ -138,7 +153,7 @@ export class Slot {
         ...(this.cfg.cacheServerUrl ? {
           ACTIONS_CACHE_URL: this.cfg.cacheServerUrl,
           ACTIONS_RUNTIME_URL: this.cfg.cacheServerUrl,
-          ACTIONS_RUNTIME_TOKEN: this.cfg.workerToken ?? '',
+          ACTIONS_RUNTIME_TOKEN: this.cfg.workerToken ? mintCacheToken(this.cfg.workerToken, this.cfg.repoUrl) : '',
         } : {}),
       },
     });

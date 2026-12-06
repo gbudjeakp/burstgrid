@@ -56,6 +56,19 @@ Jobs are placed by 2D (vCPU + memory) best-fit, largest first, and a starving la
 
 Replay your own job-size mix before choosing fleet sizes: `pnpm bench:pack --histogram mix.json` compares the previous vCPU-only strategy against the current one on cost, utilization and queue wait (options in [scripts/pack-sim.ts](scripts/pack-sim.ts)).
 
+**Big jobs.** Replayed against a memory-heavy mix (`scripts/pack-heavy.json`, 40 jobs/min, 4 h), `c6g.metal` (126 GiB usable) could not place 275 jobs of `size=4xlarge,family=memory` (128 GiB). `m6g.metal` (256 GiB) placed all of them at the lowest cost. Use a dedicated heavy fleet on a bigger host and keep `c6g.metal` for small jobs:
+
+| Host (vCPU / GiB) | Unplaceable | Peak hosts | Cost (4 h) |
+|---|---|---|---|
+| c6g.metal (64 / 126) | 275 | 68 | $568 |
+| m6g.metal (64 / 254) | 0 | 87 | $809 |
+| m5.metal x86 (96 / 382) | 0 | 56 | $1,006 |
+| r6g.metal (64 / 510) | 0 | 85 | $1,043 |
+
+**More than one GitHub App.** Each App has its own 15k/h API quota. List `extraApps` under `scheduler` or an `orgs.<org>` entry and calls spread to whichever has quota left.
+
+**Bring your own cache.** Nothing is tied to S3 or Redis. `worker.guestEnv` (`BURSTGRID_GUEST_ENV`) sets any environment variables for job code in every VM, so Nix, niks3, a Go proxy or an npm registry is one config entry (see `burstgrid.config.yaml`). Docker pulls use `BURSTGRID_REGISTRY_MIRROR`; [`deploy/cache-services/`](deploy/cache-services/) has an optional S3 + Redis mirror you can swap for any registry. AWS access for jobs: set `guest_aws_policy_arns` in Terraform.
+
 ## Configuration
 
 Config lives in `burstgrid.config.yaml` (or `BURSTGRID_CONFIG=/path/to/config.yaml`) — camelCase keys, every one also settable via env var. Full required/optional reference: [docs site](https://gbudjeakp.github.io/burstgrid/#configuration).

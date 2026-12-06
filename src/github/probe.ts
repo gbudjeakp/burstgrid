@@ -82,6 +82,7 @@ export async function probeRun(opts: ProbeOpts): Promise<void> {
         tier: selectTier(sibling.labels),
         queuedAt: new Date(),
         runnerToken,
+        runnerUrl: client.runnerUrl(owner, repo),
         githubJobId: sibling.id,
       };
       queue.enqueue(job);

@@ -91,6 +91,7 @@ export function registerWebhookRoute(
       tier: selectTier(labels),
       queuedAt: new Date(),
       runnerToken,
+      runnerUrl: client.runnerUrl(owner.login, repo),
       githubJobId,
     };
 

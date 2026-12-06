@@ -89,12 +89,13 @@ module "nat" {
 module "worker_fleet" {
   source = "./modules/worker-fleet"
 
-  vpc_id            = var.vpc_id
-  subnet_ids        = [for s in aws_subnet.worker_private : s.id]
-  ami               = var.worker_ami
-  ami_x86           = var.worker_ami_x86
-  extra_environment = var.worker_extra_environment
-  extra_user_data   = var.worker_extra_user_data
+  vpc_id                = var.vpc_id
+  subnet_ids            = [for s in aws_subnet.worker_private : s.id]
+  ami                   = var.worker_ami
+  ami_x86               = var.worker_ami_x86
+  extra_environment     = var.worker_extra_environment
+  guest_aws_policy_arns = var.guest_aws_policy_arns
+  extra_user_data       = var.worker_extra_user_data
   # coalesce() errors if every argument is null/empty, which var.scheduler_url_override's
   # default ("") plus an unresolved module output would trigger at lint/plan time.
   scheduler_url              = var.scheduler_url_override != "" ? var.scheduler_url_override : module.scheduler.worker_url

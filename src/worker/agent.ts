@@ -2,6 +2,7 @@ import type { JobAssignment, JobStatus, WorkerHeartbeat, WorkerRegistration, Job
 import { JobStatus as Status } from '../types/index.js';
 import { Slot, type SlotMode } from './slot.js';
 import { CacheServer } from './cache-server.js';
+import { CredentialsServer, CREDENTIALS_HOST, CREDENTIALS_PATH } from './credentials-server.js';
 import { SnapshotPool } from './snapshot-pool.js';
 import { recordJobDuration, logEvent } from '../telemetry/index.js';
 import { imdsGet } from './detect.js';
@@ -28,12 +29,18 @@ export interface AgentConfig {
   runnerPath?: string;
   /** Docker pull-through registry mirror URL forwarded to each VM. */
   registryMirror?: string;
+  /** DNS resolvers for guest VMs. */
+  dnsServers?: string[];
+  guestEnv?: Record<string, string>;
   /** Delivery path for runner/cache secrets. Default: 'mmds'. */
   secretDelivery?: 'mmds' | 'cmdline';
   /** Shared secret for authenticating to the scheduler. Set BURSTGRID_WORKER_TOKEN on both sides. */
   workerToken?: string;
   /** S3-backed Actions cache. When set, a CacheServer starts and ACTIONS_CACHE_URL is injected into VMs. */
   s3Cache?: { bucketName: string; region?: string; keyPrefix?: string };
+  /** Opt-in AWS credentials broker for guests (firecracker mode). See CredentialsServer. */
+  guestAws?: { roleArn: string; region?: string; durationSeconds?: number };
+  cacheResultsUrl?: string;
   /** Pre-warmed snapshot pool config. When set, the agent initialises a SnapshotPool on startup. */
   snapshotPoolCfg?: { size?: number; snapshotDir?: string };
   /** Run Firecracker through jailer (chroot + dropped-privilege uid/gid). Default: false, opt in once jailer is set up on the host. */
@@ -49,6 +56,7 @@ export class WorkerAgent {
   private registered = false;
   private streamConnected = false;
   private cacheServer: CacheServer | null = null;
+  private credentialsServer: CredentialsServer | null = null;
   private snapshotPool: SnapshotPool | null = null;
   // Each index maps to an isolated runner directory; pop on acquire, push on release.
   private freeSlotIndices: number[];
@@ -64,9 +72,16 @@ export class WorkerAgent {
       this.cacheServer = new CacheServer({
         ...this.cfg.s3Cache,
         workerToken: this.cfg.workerToken ?? '',
+        host: (this.cfg.mode ?? 'firecracker') === 'firecracker' ? '0.0.0.0' : undefined,
       });
       await this.cacheServer.start();
       signal.addEventListener('abort', () => this.cacheServer?.stop(), { once: true });
+    }
+
+    if (this.cfg.guestAws && (this.cfg.mode ?? 'firecracker') === 'firecracker') {
+      this.credentialsServer = new CredentialsServer({ ...this.cfg.guestAws, workerToken: this.cfg.workerToken ?? '' });
+      await this.credentialsServer.start();
+      signal.addEventListener('abort', () => this.credentialsServer?.stop(), { once: true });
     }
 
     if (this.cfg.snapshotPoolCfg && (this.cfg.mode ?? 'firecracker') === 'firecracker') {
@@ -80,6 +95,8 @@ export class WorkerAgent {
           memoryMiB: 2_048,
           vcpus: 2,
           registryMirror: this.cfg.registryMirror,
+          dnsServers: this.cfg.dnsServers,
+          guestEnv: this.cfg.guestEnv,
           secretDelivery: this.cfg.secretDelivery,
           cacheServerUrl: this.cacheServer ? `http://127.0.0.1:${this.cacheServer.port}/` : undefined,
           workerToken: this.cfg.workerToken,
@@ -199,13 +216,18 @@ export class WorkerAgent {
       imageCatalog: this.cfg.imageCatalog,
       runnerPath: this.cfg.runnerPath,
       registryMirror: job.registryMirror ?? this.cfg.registryMirror,
+      dnsServers: this.cfg.dnsServers,
+      guestEnv: this.cfg.guestEnv,
       secretDelivery: this.cfg.secretDelivery,
       cacheServerUrl: this.cacheServer ? `http://127.0.0.1:${this.cacheServer.port}/` : undefined,
       workerToken: this.cfg.workerToken,
+      guestAws: this.credentialsServer ? { uri: `http://${CREDENTIALS_HOST}${CREDENTIALS_PATH}`, region: this.cfg.guestAws?.region } : undefined,
+      cacheResultsUrl: this.cfg.cacheResultsUrl,
       snapshotPool: this.snapshotPool ?? undefined,
       env: job.env,
       workerId: this.cfg.workerId,
       repoUrl: `https://github.com/${job.owner}/${job.repo}`,
+      runnerUrl: job.runnerUrl,
       slotIndex,
       useJailer: this.cfg.useJailer,
       sshPublicKey: this.cfg.sshPublicKey,

@@ -148,3 +148,54 @@ describe('AppClient rate limit handling (PAT mode)', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3); // unrelated failures still get the normal retry budget
   });
 });
+
+describe('AppClientRegistry multi-App pool', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('routes away from an App that hit its rate limit', async () => {
+    const limited = AppClient.fromToken('a');
+    const healthy = AppClient.fromToken('b');
+    const reset = String(Math.floor(Date.now() / 1000) + 600);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      mockResponse(403, { message: 'rate limit exceeded' }, { 'x-ratelimit-remaining': '0', 'x-ratelimit-limit': '5000', 'x-ratelimit-reset': reset }),
+    ));
+    await limited.createRunnerToken('acme', 'r').catch(() => undefined);
+    expect(limited.availability).toBe(0);
+
+    const registry = AppClientRegistry.fromDefault(AppClient.fromToken('default'));
+    registry.register('acme', limited);
+    registry.addApp('acme', healthy);
+    for (let i = 0; i < 4; i++) expect(registry.clientFor('acme')).toBe(healthy);
+  });
+
+  it('round-robins across Apps with equal quota', () => {
+    const a = AppClient.fromToken('a');
+    const b = AppClient.fromToken('b');
+    const registry = AppClientRegistry.fromDefault(a);
+    registry.registerDefault(b);
+    const seen = new Set([registry.clientFor('x'), registry.clientFor('x')]);
+    expect(seen.size).toBe(2);
+  });
+});
+
+describe('AppClient org runner scope (PAT mode)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('defaults to repo-level registration and URL', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockResponse(201, { token: 't' }, { 'x-ratelimit-remaining': '10', 'x-ratelimit-limit': '5000' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = AppClient.fromToken('pat');
+    await client.createRunnerToken('acme', 'app');
+    expect(fetchMock.mock.calls[0][0]).toContain('/repos/acme/app/actions/runners/registration-token');
+    expect(client.runnerUrl('acme', 'app')).toBe('https://github.com/acme/app');
+  });
+
+  it('uses the org endpoint and org URL when scope is org', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(mockResponse(201, { token: 't' }, { 'x-ratelimit-remaining': '10', 'x-ratelimit-limit': '5000' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = AppClient.fromToken('pat').withRunnerScope('org');
+    await client.createRunnerToken('acme', 'app');
+    expect(fetchMock.mock.calls[0][0]).toContain('/orgs/acme/actions/runners/registration-token');
+    expect(client.runnerUrl('acme', 'app')).toBe('https://github.com/acme');
+  });
+});

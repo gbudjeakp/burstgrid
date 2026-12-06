@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { FlociContainer, type StartedFlociContainer } from '@floci/testcontainers';
 import { S3Client, CreateBucketCommand } from '@aws-sdk/client-s3';
-import { CacheServer } from '../cache-server.js';
+import { CacheServer, mintCacheToken } from '../cache-server.js';
 
 // Runs the actions/cache v1 protocol (reserve/upload/commit/get, including the presigned
 // download URL it hands back) against real Floci-emulated S3, instead of the hand-mocked
@@ -12,7 +12,7 @@ describe('CacheServer (Floci integration)', () => {
   let originalEnv: Record<string, string | undefined>;
   let server: CacheServer;
   const bucket = 'burstgrid-cache-test';
-  const token = 'test-worker-token';
+  const token = mintCacheToken('test-worker-token', 'https://github.com/acme/app');
 
   beforeAll(async () => {
     floci = await new FlociContainer().start();
@@ -32,7 +32,7 @@ describe('CacheServer (Floci integration)', () => {
     await setup.send(new CreateBucketCommand({ Bucket: bucket }));
     setup.destroy();
 
-    server = new CacheServer({ bucketName: bucket, region: floci.getRegion(), workerToken: token });
+    server = new CacheServer({ bucketName: bucket, region: floci.getRegion(), workerToken: 'test-worker-token' });
     await server.start();
   }, 90_000);
 

@@ -49,6 +49,7 @@ module "worker_fleet" {
   otel_env_ssm_parameter     = "/burstgrid/otel-collector-env"
   s3_artifacts_bucket        = aws_s3_bucket.artifacts.bucket
   aws_region                 = "us-east-1"
+  guest_aws_policy_arns      = ["arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"]
   tags                       = { Environment = "floci-dev" }
 }
 

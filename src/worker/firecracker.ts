@@ -3,6 +3,8 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { mintCacheToken } from './cache-server.js';
+import { mintCredentialsToken } from './credentials-server.js';
 import { recordVmBootDuration, recordVmResourceUsage, logVmLine, logEvent } from '../telemetry/index.js';
 
 /** Performance contract: Firecracker microVMs should boot within this window. */
@@ -22,12 +24,21 @@ export interface VMConfig {
   workerId?: string;
   /** Pull-through registry mirror URL injected as REGISTRY_MIRROR boot arg; init reads /proc/cmdline. */
   registryMirror?: string;
+  /** AWS credentials endpoint for the guest; a repo-scoped token is derived from workerToken. */
+  guestAws?: { uri: string; region?: string };
+  cacheResultsUrl?: string;
+  /** Resolvers for the guest's /etc/resolv.conf (comma-joined into DNS_SERVERS). */
+  dnsServers?: string[];
+  /** Extra env for job code, delivered as GUEST_ENV=KEY:base64(value),... so values may hold spaces and newlines. */
+  guestEnv?: Record<string, string>;
   /** S3 cache server URL injected as ACTIONS_CACHE_URL boot arg. */
   cacheServerUrl?: string;
-  /** Worker token injected as ACTIONS_RUNTIME_TOKEN so the VM can authenticate to the cache server. */
+  /** Secret from which a repo-scoped cache token is derived for the guest. Never sent to the guest as-is. */
   workerToken?: string;
   /** GitHub repo URL (https://github.com/owner/repo) — required for runner registration. */
   repoUrl?: string;
+  /** URL registered with config.sh --url; defaults to repoUrl. Differs in org-scope mode. */
+  runnerUrl?: string;
   /** Delivery path for runner/cache secrets. Default: 'mmds' keeps secrets out of /proc/cmdline. */
   secretDelivery?: 'mmds' | 'cmdline';
   /** When true, passes runner_ephemeral=1 as a boot arg so the init script runs the runner with --ephemeral. */
@@ -339,7 +350,7 @@ export class FirecrackerVM {
       // MMDS mode: token injected after boot/restore via injectMmdsToken(); boot args are minimal
       await this.apiPut('/boot-source', {
         kernel_image_path: kernelPath,
-        boot_args: `${bootBase} MMDS_MODE=1 GUEST_IP=${this.guestIp} GATEWAY=${this.hostIp}`,
+        boot_args: `${bootBase} MMDS_MODE=1 GUEST_IP=${this.guestIp} GATEWAY=${this.hostIp}${this.cfg.dnsServers?.length ? ` DNS_SERVERS=${this.cfg.dnsServers.join(',')}` : ''}`,
       });
       // Pre-populate MMDS with empty token so guest poll doesn't 404 on first request
       await this.apiPut('/mmds/config', { ipv4_address: '169.254.169.254', network_interfaces: [] });
@@ -348,15 +359,23 @@ export class FirecrackerVM {
       });
     } else {
       // Boot-arg mode (default): token + labels baked into kernel cmdline
+      const awsArg = this.cfg.guestAws && this.cfg.workerToken
+        ? ` AWS_CREDS_URI=${this.cfg.guestAws.uri} AWS_CREDS_TOKEN=${mintCredentialsToken(this.cfg.workerToken, this.cfg.repoUrl)}${this.cfg.guestAws.region ? ` AWS_REGION=${this.cfg.guestAws.region}` : ''}`
+        : '';
+      const resultsArg = this.cfg.cacheResultsUrl ? ` ACTIONS_RESULTS_URL=${this.cfg.cacheResultsUrl}` : '';
+      const dnsArg = this.cfg.dnsServers?.length ? ` DNS_SERVERS=${this.cfg.dnsServers.join(',')}` : '';
+      const guestEnvEncoded = this.guestEnvEncoded();
+      const guestEnvArg = guestEnvEncoded ? ` GUEST_ENV=${guestEnvEncoded}` : '';
       const mirrorArg = this.cfg.registryMirror ? ` REGISTRY_MIRROR=${this.cfg.registryMirror}` : '';
       const ephemeralArg = this.cfg.runnerEphemeral ? ' runner_ephemeral=1' : '';
       const cacheArg = this.cfg.cacheServerUrl
-        ? ` ACTIONS_CACHE_URL=${this.cfg.cacheServerUrl} ACTIONS_RUNTIME_URL=${this.cfg.cacheServerUrl} ACTIONS_RUNTIME_TOKEN=${this.cfg.workerToken ?? ''}`
+        ? ` ACTIONS_CACHE_URL=${this.guestCacheUrl()} ACTIONS_RUNTIME_URL=${this.guestCacheUrl()} ACTIONS_RUNTIME_TOKEN=${this.cacheToken()}`
         : '';
-      const repoArg = this.cfg.repoUrl ? ` RUNNER_REPO_URL=${this.cfg.repoUrl}` : '';
+      const registerUrl = this.cfg.runnerUrl ?? this.cfg.repoUrl;
+      const repoArg = registerUrl ? ` RUNNER_REPO_URL=${registerUrl}` : '';
       await this.apiPut('/boot-source', {
         kernel_image_path: kernelPath,
-        boot_args: `${bootBase} RUNNER_TOKEN=${this.cfg.runnerToken} RUNNER_LABELS=${this.cfg.runnerLabels} GUEST_IP=${this.guestIp} GATEWAY=${this.hostIp}${repoArg}${mirrorArg}${ephemeralArg}${cacheArg}${sshArg}`,
+        boot_args: `${bootBase} RUNNER_TOKEN=${this.cfg.runnerToken} RUNNER_LABELS=${this.cfg.runnerLabels} GUEST_IP=${this.guestIp} GATEWAY=${this.hostIp}${repoArg}${dnsArg}${resultsArg}${guestEnvArg}${awsArg}${mirrorArg}${ephemeralArg}${cacheArg}${sshArg}`,
       });
     }
     await this.apiPut('/drives/rootfs', {
@@ -382,19 +401,43 @@ export class FirecrackerVM {
     });
   }
 
+  /** The host's loopback is unreachable from the guest; point it at the host end of the tap link. */
+  private guestCacheUrl(): string {
+    if (!this.cfg.cacheServerUrl) return '';
+    const u = new URL(this.cfg.cacheServerUrl);
+    u.hostname = this.hostIp;
+    return u.toString();
+  }
+
+  private cacheToken(): string {
+    return this.cfg.workerToken ? mintCacheToken(this.cfg.workerToken, this.cfg.repoUrl) : '';
+  }
+
   private shouldUseMmds(): boolean {
     return this.cfg.mmdsMode === true || this.cfg.secretDelivery !== 'cmdline';
+  }
+
+  private guestEnvEncoded(): string {
+    return Object.entries(this.cfg.guestEnv ?? {})
+      .map(([k, v]) => `${k}:${Buffer.from(v).toString('base64')}`)
+      .join(',');
   }
 
   private mmdsMetadata(runnerToken: string, runnerLabels: string): Record<string, string> {
     return {
       'runner-token': runnerToken,
       'runner-labels': runnerLabels,
-      'runner-repo-url': this.cfg.repoUrl ?? '',
+      'runner-repo-url': this.cfg.runnerUrl ?? this.cfg.repoUrl ?? '',
       'registry-mirror': this.cfg.registryMirror ?? '',
-      'actions-cache-url': this.cfg.cacheServerUrl ?? '',
-      'actions-runtime-url': this.cfg.cacheServerUrl ?? '',
-      'actions-runtime-token': this.cfg.workerToken ?? '',
+      'dns-servers': this.cfg.dnsServers?.join(',') ?? '',
+      'guest-env': this.guestEnvEncoded(),
+      'aws-creds-uri': this.cfg.guestAws && this.cfg.workerToken ? this.cfg.guestAws.uri : '',
+      'aws-creds-token': this.cfg.guestAws && this.cfg.workerToken ? mintCredentialsToken(this.cfg.workerToken, this.cfg.repoUrl) : '',
+      'aws-region': this.cfg.guestAws?.region ?? '',
+      'actions-results-url': this.cfg.cacheResultsUrl ?? '',
+      'actions-cache-url': this.guestCacheUrl(),
+      'actions-runtime-url': this.guestCacheUrl(),
+      'actions-runtime-token': this.cacheToken(),
       'runner-ephemeral': this.cfg.runnerEphemeral ? '1' : '0',
       'ssh-public-key-b64': this.cfg.sshPublicKey ? Buffer.from(this.cfg.sshPublicKey).toString('base64') : '',
     };

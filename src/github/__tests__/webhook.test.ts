@@ -17,6 +17,7 @@ function buildApp(secret = SECRET) {
   const app = Fastify({ logger: false });
   const queue = new JobQueue();
   const mockClient = {
+    runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
     createRunnerToken: vi.fn().mockResolvedValue('runner-token-xyz'),
     // Return empty list so fire-and-forget probeRun does nothing
     listJobsForRun: vi.fn().mockResolvedValue([]),
@@ -249,6 +250,7 @@ describe('POST /webhook/github', () => {
     const app = Fastify({ logger: false });
     const queue = new JobQueue();
     const mockClient = {
+      runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
       createRunnerToken: vi.fn().mockResolvedValue('tok'),
       listJobsForRun: vi.fn().mockResolvedValue([]),
     } as unknown as AppClient;
@@ -274,8 +276,8 @@ describe('POST /webhook/github', () => {
   it('routes to the per-org client when one is registered', async () => {
     const app = Fastify({ logger: false });
     const queue = new JobQueue();
-    const defaultClient = { createRunnerToken: vi.fn().mockResolvedValue('default-token'), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
-    const orgClient = { createRunnerToken: vi.fn().mockResolvedValue('org-token'), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
+    const defaultClient = { runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`, createRunnerToken: vi.fn().mockResolvedValue('default-token'), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
+    const orgClient = { runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`, createRunnerToken: vi.fn().mockResolvedValue('org-token'), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
     const registry = AppClientRegistry.fromDefault(defaultClient);
     registry.register('org', orgClient);
     app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (req, body, done) => {

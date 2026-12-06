@@ -57,6 +57,12 @@ RUNNER_REPO_URL="$(extract RUNNER_REPO_URL)"
 REGISTRY_MIRROR="$(extract REGISTRY_MIRROR)"
 GUEST_IP="$(extract GUEST_IP)"
 GATEWAY="$(extract GATEWAY)"
+DNS_SERVERS="$(extract DNS_SERVERS)"
+GUEST_ENV="$(extract GUEST_ENV)"
+AWS_CREDS_URI="$(extract AWS_CREDS_URI)"
+AWS_CREDS_TOKEN="$(extract AWS_CREDS_TOKEN)"
+AWS_REGION="$(extract AWS_REGION)"
+ACTIONS_RESULTS_URL="$(extract ACTIONS_RESULTS_URL)"
 SSH_PUBKEY="$(extract SSH_PUBKEY_B64)"
 MMDS_MODE="$(extract MMDS_MODE)"
 ACTIONS_CACHE_URL="$(extract ACTIONS_CACHE_URL)"
@@ -78,6 +84,12 @@ if [ "$MMDS_MODE" = "1" ]; then
     ACTIONS_RUNTIME_URL="$(mmds_get actions-runtime-url)"
     ACTIONS_RUNTIME_TOKEN="$(mmds_get actions-runtime-token)"
     SSH_PUBKEY="$(mmds_get ssh-public-key-b64)"
+    DNS_SERVERS="$(mmds_get dns-servers)"
+    GUEST_ENV="$(mmds_get guest-env)"
+    AWS_CREDS_URI="$(mmds_get aws-creds-uri)"
+    AWS_CREDS_TOKEN="$(mmds_get aws-creds-token)"
+    AWS_REGION="$(mmds_get aws-region)"
+    ACTIONS_RESULTS_URL="$(mmds_get actions-results-url)"
     [ -n "$RUNNER_TOKEN" ] && [ -n "$RUNNER_REPO_URL" ] && break
     sleep 0.25
     i=$((i+1))
@@ -99,7 +111,24 @@ if [ -n "$GUEST_IP" ] && [ -n "$GATEWAY" ]; then
   ip addr add "${GUEST_IP}/30" dev eth0 2>/dev/null || true
   ip link set eth0 up
   ip route add default via "$GATEWAY"
-  printf 'nameserver 8.8.8.8\nnameserver 8.8.4.4\n' > /etc/resolv.conf
+  # ECS credentials address; the worker host answers on it (see src/worker/credentials-server.ts)
+  ip route add 169.254.170.2/32 via "$GATEWAY" 2>/dev/null || true
+  : > /etc/resolv.conf
+  for ns in $(echo "${DNS_SERVERS:-8.8.8.8,8.8.4.4}" | tr ',' ' '); do
+    echo "nameserver $ns" >> /etc/resolv.conf
+  done
+fi
+
+# ── Optional: operator-defined environment (worker.guestEnv) ──────────────────
+# Lets any cache or tool be configured (NIX_CONFIG, GOPROXY, npm registry, ...). Format:
+# KEY:base64(value),KEY2:base64(value2)
+if [ -n "$GUEST_ENV" ]; then
+  for pair in $(echo "$GUEST_ENV" | tr ',' ' '); do
+    _k="${pair%%:*}"
+    case "$_k" in ""|[0-9]*|*[!A-Za-z0-9_]*) continue ;; esac
+    _v="$(echo "${pair#*:}" | base64 -d 2>/dev/null)" || continue
+    export "$_k=$_v"
+  done
 fi
 
 # ── Optional: debug SSH access ─────────────────────────────────────────────────
@@ -174,10 +203,39 @@ export ACTIONS_CACHE_URL
 export ACTIONS_RUNTIME_URL
 export ACTIONS_RUNTIME_TOKEN
 
+# Standard AWS SDK/CLI container-credentials variables; absent unless the operator enabled guestAws.
+if [ -n "$AWS_CREDS_URI" ] && [ -n "$AWS_CREDS_TOKEN" ]; then
+  export AWS_CONTAINER_CREDENTIALS_FULL_URI="$AWS_CREDS_URI"
+  export AWS_CONTAINER_AUTHORIZATION_TOKEN="$AWS_CREDS_TOKEN"
+  if [ -n "$AWS_REGION" ]; then
+    export AWS_REGION
+    export AWS_DEFAULT_REGION="$AWS_REGION"
+  fi
+fi
+
 # Derive a unique runner name from the guest IP (guaranteed unique per-slot).
 # Falls back to a random hex string if GUEST_IP is not set.
 _ip_tag="$(echo "${GUEST_IP:-}" | tr '.' '-')"
 RUNNER_NAME="burstgrid-${_ip_tag:-$(dd if=/dev/urandom bs=4 count=1 2>/dev/null | od -A n -t x4 | tr -d ' \n')}"
+
+# External cache v2 server: the stock runner overwrites ACTIONS_RESULTS_URL with GitHub's endpoint on
+# every job. Renaming that string in Runner.Worker.dll (UTF-16) to ACTIONS_RESULTS_ORL makes the runner
+# write a dummy variable instead, so the URL exported below survives. Only done when an operator opted
+# in, because the cache server must then proxy artifact traffic (falcondev's does). Auto-update is
+# disabled so a runner self-update cannot restore the stock binary and silently bypass the cache.
+RUNNER_EXTRA_ARGS=""
+if [ -n "$ACTIONS_RESULTS_URL" ]; then
+  WORKER_DLL="$RUNNER_DIR/bin/Runner.Worker.dll"
+  sed -i 's/\x41\x00\x43\x00\x54\x00\x49\x00\x4F\x00\x4E\x00\x53\x00\x5F\x00\x52\x00\x45\x00\x53\x00\x55\x00\x4C\x00\x54\x00\x53\x00\x5F\x00\x55\x00\x52\x00\x4C\x00/\x41\x00\x43\x00\x54\x00\x49\x00\x4F\x00\x4E\x00\x53\x00\x5F\x00\x52\x00\x45\x00\x53\x00\x55\x00\x4C\x00\x54\x00\x53\x00\x5F\x00\x4F\x00\x52\x00\x4C\x00/g' "$WORKER_DLL" 2>/dev/null || true
+  if grep -qaP 'R\x00E\x00S\x00U\x00L\x00T\x00S\x00_\x00O\x00R\x00L\x00' "$WORKER_DLL" 2>/dev/null; then
+    export ACTIONS_RESULTS_URL
+    export ACTIONS_CACHE_SERVICE_V2=true
+    RUNNER_EXTRA_ARGS="--disableupdate"
+  else
+    echo "[init] WARN: could not patch runner for external cache; using GitHub's cache" >&2
+    unset ACTIONS_RESULTS_URL
+  fi
+fi
 
 # Register as an ephemeral runner — removed automatically after one job.
 # config.sh may exit non-zero even when configuration succeeds (Runner.Listener
@@ -187,6 +245,7 @@ RUNNER_NAME="burstgrid-${_ip_tag:-$(dd if=/dev/urandom bs=4 count=1 2>/dev/null 
   --unattended \
   --ephemeral \
   --replace \
+  $RUNNER_EXTRA_ARGS \
   --url "$RUNNER_REPO_URL" \
   --token "$RUNNER_TOKEN" \
   --labels "$RUNNER_LABELS" \

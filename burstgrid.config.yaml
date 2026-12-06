@@ -3,6 +3,15 @@
 # Place this file at the project root (or set BURSTGRID_CONFIG to its path).
 
 scheduler:
+  # Where ephemeral runners register: 'repo' (default) or 'org'. Org scope lets any repo the runner
+  # group allows use the fleet and needs the App's "Self-hosted runners: read & write" ORG permission.
+  # Override per org under `orgs:`. Env: BURSTGRID_RUNNER_SCOPE
+  # runnerScope: org
+  # More GitHub Apps (installed on the same org) multiply the 15k/h API quota; calls go to the App
+  # with the most quota left. Same `extraApps` list works under an `orgs.<org>` entry.
+  # extraApps:
+  #   - { appId: 222222, privateKeyEnv: GITHUB_APP_2_KEY }
+  #   - { appId: 333333, privateKeyEnv: GITHUB_APP_3_KEY }
   maxQueueDepth: 500        # 503 returned above this; GitHub retries for 72 h
   rateLimitMax: 1000        # max webhook requests per window
   rateLimitWindow: "1 minute"
@@ -63,6 +72,18 @@ autoscaler:
     #     instanceVcpus: 96
     #     instanceMemoryMiB: 196608
     #     ...
+
+    # Heavy-job fleet: 4xlarge,family=memory is 32 vCPU / 128 GiB, which does not fit c6g.metal
+    # (126 GiB usable). m6g.metal is 64 vCPU / 256 GiB. See "Big jobs" in the README.
+    #   - name: heavy
+    #     sizeTag: "burstgrid:size=4xlarge"
+    #     instanceTypes: [m6g.metal]
+    #     instanceVcpus: 64
+    #     instanceMemoryMiB: 260096
+    #     launchTemplateId: lt-REPLACE_ME
+    #     subnetIds: [subnet-REPLACE_ME]
+    #     slotsPerWorker: 8
+    #     capacityType: spot
 
     # medium — 2 vCPU / 2 GiB per VM → 32 concurrent VMs per metal instance
     - name: medium
@@ -132,6 +153,29 @@ autoscaler:
 #   # For AWS: use an ECR pull-through cache endpoint or a registry:2 sidecar.
 #   # Env: BURSTGRID_REGISTRY_MIRROR
 #   registryMirror: http://10.0.0.1:5000
+#
+#   # DNS resolvers for guest VMs. Default 8.8.8.8, 8.8.4.4. Set to your VPC resolver
+#   # (VPC CIDR base + 2) so private hosted zones and internal endpoints resolve.
+#   # Env: BURSTGRID_DNS_SERVERS (comma-separated)
+#   dnsServers: [10.0.0.2]
+#
+#   # Bring any cache or tool: extra environment variables for job code in every VM. Values may
+#   # span lines. Visible to jobs, so no secrets. Env: BURSTGRID_GUEST_ENV (JSON object)
+#   guestEnv:
+#     NIX_CONFIG: |
+#       extra-substituters = https://niks3.example.com
+#       extra-trusted-public-keys = niks3.example.com-1:BASE64KEY=
+#     GOPROXY: http://goproxy.internal:3000
+#
+#   # AWS credentials for job code in guest VMs (opt-in). Inside a microVM, 169.254.169.254 is
+#   # Firecracker's MMDS, not EC2 IMDS, so the host's instance profile is not reachable. With this set,
+#   # the worker assumes `roleArn` and serves short-lived, per-repo credentials over the ECS credentials
+#   # protocol (AWS_CONTAINER_CREDENTIALS_FULL_URI), which the AWS CLI/SDKs pick up automatically.
+#   # The role's trust policy must allow the worker's instance role to sts:AssumeRole. Keep it
+#   # least-privilege: any job in an allowed repo can use it. Env: BURSTGRID_GUEST_ROLE_ARN
+#   guestAws:
+#     roleArn: arn:aws:iam::123456789012:role/burstgrid-guest
+#     region: us-west-2
 
 backends:
   # Redis (ElastiCache) — enables job queue durability and worker registry persistence.

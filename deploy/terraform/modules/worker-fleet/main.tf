@@ -9,6 +9,11 @@ variable "extra_environment" {
   type    = map(string)
   default = {}
 }
+variable "guest_aws_policy_arns" {
+  description = "Managed policies for the role job code in microVMs assumes. Empty = no guest AWS credentials."
+  type        = list(string)
+  default     = []
+}
 variable "extra_user_data" {
   type    = string
   default = ""
@@ -119,6 +124,42 @@ resource "aws_iam_role_policy" "worker" {
   })
 }
 
+# ── Guest role: AWS credentials for job code inside microVMs ──────────────────
+# The worker assumes this role per repo (ECS credentials protocol, 169.254.170.2) so jobs get
+# short-lived credentials without ever seeing the host's instance profile.
+
+resource "aws_iam_role" "guest" {
+  count       = length(var.guest_aws_policy_arns) > 0 ? 1 : 0
+  name_prefix = "burstgrid-guest-"
+  assume_role_policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Action = "sts:AssumeRole", Effect = "Allow", Principal = { AWS = aws_iam_role.worker.arn } }]
+  })
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "guest" {
+  count      = length(aws_iam_role.guest) > 0 ? length(var.guest_aws_policy_arns) : 0
+  role       = aws_iam_role.guest[0].name
+  policy_arn = var.guest_aws_policy_arns[count.index]
+}
+
+resource "aws_iam_role_policy" "worker_assume_guest" {
+  count = length(aws_iam_role.guest)
+  name  = "burstgrid-assume-guest"
+  role  = aws_iam_role.worker.id
+  policy = jsonencode({
+    Version   = "2012-10-17"
+    Statement = [{ Effect = "Allow", Action = "sts:AssumeRole", Resource = aws_iam_role.guest[0].arn }]
+  })
+}
+
+locals {
+  guest_env = length(aws_iam_role.guest) > 0 ? {
+    BURSTGRID_GUEST_ROLE_ARN = aws_iam_role.guest[0].arn
+  } : {}
+}
+
 # SSM allows ops access without SSH key pairs
 resource "aws_iam_role_policy_attachment" "worker_ssm" {
   role       = aws_iam_role.worker.name
@@ -202,7 +243,7 @@ resource "aws_launch_template" "fleet" {
     aws_region                 = var.aws_region
     firecracker_version        = "v1.16.1"
     fleet_name                 = each.key
-    extra_environment          = var.extra_environment
+    extra_environment          = merge(var.extra_environment, local.guest_env)
     extra_user_data            = var.extra_user_data
   }))
 

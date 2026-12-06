@@ -1,0 +1,8 @@
+[
+  { "size": "medium", "weight": 40, "meanMinutes": 5 },
+  { "size": "large", "weight": 34, "meanMinutes": 8 },
+  { "size": "xlarge", "weight": 12, "meanMinutes": 12 },
+  { "size": "2xlarge", "weight": 6, "meanMinutes": 20 },
+  { "size": "2xlarge", "family": "memory", "weight": 5, "meanMinutes": 25 },
+  { "size": "4xlarge", "family": "memory", "weight": 3, "meanMinutes": 30 }
+]

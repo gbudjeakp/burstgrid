@@ -356,15 +356,13 @@ describe('Autoscaler demand-driven headroom', () => {
     a.stop();
   });
 
-  it('scales headroom down for a trickle and drops it once arrivals age out', async () => {
+  it('keeps no spare host for a trickle that would not fill one', async () => {
     vi.useFakeTimers();
     const queue = makeQueue(10);
     drain(queue);
     const a = new Autoscaler(new WorkerPool(), queue, [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
     await evaluate(a);
-    expect(pendingOf(a)).toBe(1); // 10/300 x 90 = 3 slots => 1 host
-    vi.advanceTimersByTime(6 * 60_000);
-    expect(queue.recentArrivals(5 * 60_000)).toHaveLength(0);
+    expect(pendingOf(a)).toBe(0); // 10/300 x 90 = 3 expected jobs < 4 slots per host
     a.stop();
     vi.useRealTimers();
   });

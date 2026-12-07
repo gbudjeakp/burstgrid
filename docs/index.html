@@ -548,7 +548,7 @@ route53_zone_id       = "Z0123456789"</code></pre>
 <h2 id="scaling">Scaling and warm capacity</h2>
 <ul>
   <li><strong>Fleet ceiling.</strong> <code>maxWorkers</code> caps a fleet. Leave it unset for an automatic ceiling that follows demand and stops at your account's vCPU or spot quota, learned from launch errors and retried every 30 minutes.</li>
-  <li><strong>Warm headroom (off by default).</strong> <code>warmFreeSlots</code> caps demand-driven headroom. The autoscaler keeps enough free slots for the jobs expected during one host boot, based on the recent arrival rate. An idle fleet gets none and costs nothing.</li>
+  <li><strong>Warm headroom (off by default).</strong> <code>warmFreeSlots</code> caps demand-driven headroom. The autoscaler keeps whole spare hosts for the jobs expected during one host boot, based on the recent arrival rate. Hosts bill the same idle or busy, so a spare is only kept when expected arrivals would fill it.</li>
   <li><strong>Scale-down.</strong> Idle workers terminate after 300 s. One warm standby per fleet is kept by default. Set <code>scaleDownAfterIdleSec: 0</code> on a fleet to scale to zero.</li>
   <li><strong>Snapshot pool.</strong> <code>BURSTGRID_SNAPSHOT_POOL_SIZE=4</code> keeps pre-booted microVM snapshots on each worker, so a job starts from a restore in a few milliseconds instead of a 150 ms cold boot. The pool refills in the background.</li>
   <li><strong>Per-repo limits.</strong> Cap concurrency per repo. Jobs over the cap queue rather than drop.

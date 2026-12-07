@@ -52,7 +52,8 @@ export interface TierFleet {
   /**
    * Upper bound on demand-driven warm headroom (free slots), off by default. Headroom is not
    * static: each cycle the autoscaler measures this fleet's recent job arrival rate and keeps
-   * enough free slots to absorb the jobs expected during one host boot (~90 s), up to this cap.
+   * whole spare hosts to absorb the jobs expected during one host boot (~90 s), up to this cap.
+   * A host bills the same idle or busy, so a spare is kept only when expected arrivals would fill it.
    * Idle fleets get no headroom and cost nothing; a burst starts on warm hosts instead of
    * waiting for an EC2 boot. Booting hosts count, queued jobs are subtracted, and idle hosts
    * needed for the current headroom are exempt from scale-down.
@@ -294,7 +295,11 @@ export class Autoscaler {
     const arrived = this.queue.recentArrivals(ARRIVAL_WINDOW_MS)
       .filter(labels => this.fleetCanHost(fleet, { ...vmSizeFromLabels(labels), capLabels: labels.filter(l => !isSchedulerLabel(l)) }))
       .length;
-    return Math.min(cap, Math.ceil(arrived / (ARRIVAL_WINDOW_MS / 1_000) * BOOT_LEAD_SEC));
+    const expected = arrived / (ARRIVAL_WINDOW_MS / 1_000) * BOOT_LEAD_SEC;
+    // Hosts bill for every running hour whatever their load, so only keep a spare host when
+    // expected arrivals would fill it; a trickle is cheaper to serve with a cold boot.
+    const wholeHosts = Math.floor(expected / fleet.slotsPerWorker);
+    return Math.min(cap, wholeHosts * fleet.slotsPerWorker);
   }
 
   private emptyHost(fleet: TierFleet): SimHost {

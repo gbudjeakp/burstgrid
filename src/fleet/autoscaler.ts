@@ -20,6 +20,9 @@ const CAPACITY_COOLDOWN_MS = 5 * 60 * 1_000;
 /** Account-level limits (as opposed to a type/AZ being out of stock): the fleet cannot grow until quota rises. */
 const QUOTA_ERROR = /VcpuLimitExceeded|MaxSpotInstanceCountExceeded|InstanceLimitExceeded/i;
 const QUOTA_RETRY_MS = 30 * 60 * 1_000;
+/** Arrival-rate window and the host boot time that headroom must cover. */
+const ARRIVAL_WINDOW_MS = 5 * 60 * 1_000;
+const BOOT_LEAD_SEC = 90;
 
 export interface TierFleet {
   /** Human-readable name for logging (e.g. 'standard', 'large', 'xlarge'). */
@@ -47,10 +50,12 @@ export interface TierFleet {
    */
   minIdleWorkers?: number;
   /**
-   * Free job slots to keep available in this fleet ahead of demand. When fewer are free (counting
-   * hosts still booting and subtracting queued jobs the fleet can host), new hosts launch before
-   * jobs arrive, so bursts start on warm capacity instead of waiting ~1 min for an EC2 boot.
-   * Idle hosts needed to hold this headroom are also exempt from scale-down. Default: 0.
+   * Upper bound on demand-driven warm headroom (free slots), off by default. Headroom is not
+   * static: each cycle the autoscaler measures this fleet's recent job arrival rate and keeps
+   * enough free slots to absorb the jobs expected during one host boot (~90 s), up to this cap.
+   * Idle fleets get no headroom and cost nothing; a burst starts on warm hosts instead of
+   * waiting for an EC2 boot. Booting hosts count, queued jobs are subtracted, and idle hosts
+   * needed for the current headroom are exempt from scale-down.
    */
   warmFreeSlots?: number;
   /**
@@ -167,7 +172,7 @@ export class Autoscaler {
   private async scaleDownGlobal(): Promise<void> {
     const idleMs = Math.min(...this.fleets.map(f => (f.scaleDownAfterIdleSec ?? 300))) * 1_000;
     const minIdle = Math.max(0, ...this.fleets.map(f =>
-      Math.max(f.minIdleWorkers ?? 0, Math.ceil((f.warmFreeSlots ?? 0) / f.slotsPerWorker))));
+      Math.max(f.minIdleWorkers ?? 0, Math.ceil(this.targetHeadroom(f) / f.slotsPerWorker))));
     const maxAgeSec = Math.min(...this.fleets.map(f => f.maxWorkerAgeSec ?? Infinity));
 
     const timedOut = this.pool.idleWorkers('', idleMs);
@@ -239,7 +244,7 @@ export class Autoscaler {
     }
 
     const unplaced = demands.filter(d => !placeOnSimHosts(hosts, d, policy));
-    if (unplaced.length === 0 && !this.fleets.some(f => (f.warmFreeSlots ?? 0) > 0)) return;
+    if (unplaced.length === 0 && !this.fleets.some(f => this.targetHeadroom(f) > 0)) return;
 
     // Largest-instance fleets first → fewest instances needed to cover demand
     const sorted = [...this.fleets].sort(
@@ -268,7 +273,7 @@ export class Autoscaler {
     }
 
     for (const fleet of sorted) {
-      const warm = fleet.warmFreeSlots ?? 0;
+      const warm = this.targetHeadroom(fleet);
       if (warm > 0) {
         const hostable = demands.filter(d => this.fleetCanHost(fleet, d)).length;
         const free = this.pool.fleetFreeSlots(fleet.name)
@@ -280,6 +285,16 @@ export class Autoscaler {
       const count = opened.get(fleet.name) ?? 0;
       if (count > 0) await this.launchWorkers(count, fleet);
     }
+  }
+
+  /** Free slots worth keeping warm: expected arrivals during one boot, from the recent rate, capped by warmFreeSlots. */
+  private targetHeadroom(fleet: TierFleet): number {
+    const cap = fleet.warmFreeSlots ?? 0;
+    if (cap <= 0) return 0;
+    const arrived = this.queue.recentArrivals(ARRIVAL_WINDOW_MS)
+      .filter(labels => this.fleetCanHost(fleet, { ...vmSizeFromLabels(labels), capLabels: labels.filter(l => !isSchedulerLabel(l)) }))
+      .length;
+    return Math.min(cap, Math.ceil(arrived / (ARRIVAL_WINDOW_MS / 1_000) * BOOT_LEAD_SEC));
   }
 
   private emptyHost(fleet: TierFleet): SimHost {

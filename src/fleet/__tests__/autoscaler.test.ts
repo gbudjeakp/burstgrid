@@ -332,28 +332,56 @@ describe('Autoscaler disruption budget + expiration', () => {
   });
 });
 
-describe('Autoscaler warm headroom', () => {
+describe('Autoscaler demand-driven headroom', () => {
   const evaluate = (a: Autoscaler) => (a as unknown as { evaluate(): Promise<void> }).evaluate();
   const pendingOf = (a: Autoscaler) => (a as unknown as { activePendingCount(n: string): number }).activePendingCount('test');
+  const drain = (q: JobQueue) => { for (const j of q.takeAll()) q.commit([j]); };
 
-  it('launches hosts for warmFreeSlots with an empty queue', async () => {
+  it('costs nothing when no jobs have arrived', async () => {
     const a = new Autoscaler(new WorkerPool(), makeQueue(0), [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
     await evaluate(a);
-    expect(pendingOf(a)).toBe(2); // 8 slots / 4 per host
+    expect(pendingOf(a)).toBe(0);
+    a.stop();
+  });
+
+  it('keeps headroom proportional to the recent arrival rate, capped by warmFreeSlots', async () => {
+    // 100 jobs in 5 min = 0.33/s x 90 s = 30 slots, capped at 8 => 2 hosts of 4 slots
+    const queue = makeQueue(100);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(2);
     await evaluate(a);
     expect(pendingOf(a)).toBe(2); // booting hosts count toward headroom
     a.stop();
   });
 
-  it('adds headroom on top of queued demand and respects maxWorkers', async () => {
-    const a = new Autoscaler(new WorkerPool(), makeQueue(4), [{ ...FLEET, warmFreeSlots: 8, maxWorkers: 2 }], 30_000);
+  it('scales headroom down for a trickle and drops it once arrivals age out', async () => {
+    vi.useFakeTimers();
+    const queue = makeQueue(10);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(1); // 10/300 x 90 = 3 slots => 1 host
+    vi.advanceTimersByTime(6 * 60_000);
+    expect(queue.recentArrivals(5 * 60_000)).toHaveLength(0);
+    a.stop();
+    vi.useRealTimers();
+  });
+
+  it('respects maxWorkers', async () => {
+    const queue = makeQueue(100);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [{ ...FLEET, warmFreeSlots: 40, maxWorkers: 2 }], 30_000);
     await evaluate(a);
     expect(pendingOf(a)).toBe(2);
     a.stop();
   });
 
-  it('launches nothing without warmFreeSlots and an empty queue', async () => {
-    const a = new Autoscaler(new WorkerPool(), makeQueue(0), [FLEET], 30_000);
+  it('is off without warmFreeSlots', async () => {
+    const queue = makeQueue(100);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [FLEET], 30_000);
     await evaluate(a);
     expect(pendingOf(a)).toBe(0);
     a.stop();

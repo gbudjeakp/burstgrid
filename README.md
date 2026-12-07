@@ -79,7 +79,7 @@ Run `npx burstgrid doctor` before a real test or production rollout — it check
 
 **Fleet ceiling.** `maxWorkers` is a fleet-wide ceiling (workers report their fleet via `BURSTGRID_FLEET`). Leave it unset for an automatic ceiling: scale-up follows demand (bounded by `BURSTGRID_MAX_QUEUE_DEPTH`) and stops at your account's vCPU/spot quota, learned from launch errors and retried every 30 minutes.
 
-**Warm headroom.** Set `warmFreeSlots` on a fleet to keep that many free job slots ahead of demand. The autoscaler launches hosts before jobs arrive (booting hosts count, queued jobs are subtracted), so bursts start on warm capacity instead of waiting for an EC2 boot. Idle hosts that hold the headroom are exempt from scale-down.
+**Warm headroom (off by default).** Set `warmFreeSlots` on a fleet to cap demand-driven headroom. The autoscaler measures the recent job arrival rate and keeps enough free slots for the jobs expected during one host boot (~90 s), up to the cap. An idle fleet gets none and costs nothing; a burst starts on warm hosts instead of waiting for an EC2 boot.
 
 ## Production deploy
 

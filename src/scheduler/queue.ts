@@ -17,6 +17,7 @@ export class JobQueue extends EventEmitter {
     TIER_PRIORITY.map(t => [t, []]),
   );
   private redisBackend?: RedisQueueBackend;
+  private arrivals: Array<{ at: number; labels: string[] }> = [];
 
   /** Attach a Redis backend for job durability and cross-instance pub/sub wakeup. */
   attachRedis(backend: RedisQueueBackend): void {
@@ -38,6 +39,7 @@ export class JobQueue extends EventEmitter {
 
   enqueue(job: Job): void {
     job.queuedAt = new Date();
+    this.arrivals.push({ at: Date.now(), labels: job.labels });
     this.queues.get(job.tier)!.push(job);
     this.emit('job');
     void this.redisBackend?.enqueue(job).catch(err =>
@@ -102,6 +104,15 @@ export class JobQueue extends EventEmitter {
     for (const tier of TIER_PRIORITY) {
       yield* this.queues.get(tier)!;
     }
+  }
+
+  /** Labels of jobs enqueued within the last windowMs; the autoscaler derives the arrival rate from this. */
+  recentArrivals(windowMs: number): string[][] {
+    const cutoff = Date.now() - windowMs;
+    if (this.arrivals.length > 0 && this.arrivals[0].at < Date.now() - 10 * 60_000) {
+      this.arrivals = this.arrivals.filter(a => a.at >= Date.now() - 10 * 60_000);
+    }
+    return this.arrivals.filter(a => a.at >= cutoff).map(a => a.labels);
   }
 
   get depth(): number {

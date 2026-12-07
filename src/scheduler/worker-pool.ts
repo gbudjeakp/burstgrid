@@ -335,6 +335,15 @@ export class WorkerPool {
     return n;
   }
 
+  /** Free job slots on connected, schedulable workers of a fleet. */
+  fleetFreeSlots(fleet: string): number {
+    let n = 0;
+    for (const w of this.workers.values()) {
+      if (w.fleet === fleet && w.stream?.writable && !w.cordoned) n += w.freeSlots;
+    }
+    return n;
+  }
+
   get connectedCount(): number {
     return [...this.workers.values()].filter(w => w.stream?.writable).length;
   }

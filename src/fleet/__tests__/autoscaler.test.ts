@@ -331,3 +331,57 @@ describe('Autoscaler disruption budget + expiration', () => {
     autoscaler.stop();
   });
 });
+
+describe('Autoscaler demand-driven headroom', () => {
+  const evaluate = (a: Autoscaler) => (a as unknown as { evaluate(): Promise<void> }).evaluate();
+  const pendingOf = (a: Autoscaler) => (a as unknown as { activePendingCount(n: string): number }).activePendingCount('test');
+  const drain = (q: JobQueue) => { for (const j of q.takeAll()) q.commit([j]); };
+
+  it('costs nothing when no jobs have arrived', async () => {
+    const a = new Autoscaler(new WorkerPool(), makeQueue(0), [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(0);
+    a.stop();
+  });
+
+  it('keeps headroom proportional to the recent arrival rate, capped by warmFreeSlots', async () => {
+    // 100 jobs in 5 min = 0.33/s x 90 s = 30 slots, capped at 8 => 2 hosts of 4 slots
+    const queue = makeQueue(100);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(2);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(2); // booting hosts count toward headroom
+    a.stop();
+  });
+
+  it('keeps no spare host for a trickle that would not fill one', async () => {
+    vi.useFakeTimers();
+    const queue = makeQueue(10);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(0); // 10/300 x 90 = 3 expected jobs < 4 slots per host
+    a.stop();
+    vi.useRealTimers();
+  });
+
+  it('respects maxWorkers', async () => {
+    const queue = makeQueue(100);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [{ ...FLEET, warmFreeSlots: 40, maxWorkers: 2 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(2);
+    a.stop();
+  });
+
+  it('is off without warmFreeSlots', async () => {
+    const queue = makeQueue(100);
+    drain(queue);
+    const a = new Autoscaler(new WorkerPool(), queue, [FLEET], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(0);
+    a.stop();
+  });
+});

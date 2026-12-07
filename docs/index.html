@@ -554,6 +554,7 @@ route53_zone_id       = "Z0123456789"</code></pre>
     - name: standard
       slotsPerWorker: 8
       warmFreeSlots: 16   # at most 2 spare hosts, only during bursts</code></pre></li>
+  <li><strong>Recommended warm setup.</strong> Combine three layers: <code>warmFreeSlots</code> for bursts (no cost when idle), <code>minIdleWorkers: 1</code> on your busiest fleet for an always-ready host, and the snapshot pool for millisecond microVM starts on hosts that are already up.</li>
   <li><strong>Scale-down.</strong> Idle workers terminate after 300 s (<code>scaleDownAfterIdleSec</code>), so a fleet scales to zero by default. Set <code>minIdleWorkers</code> to keep a fixed number of hosts running.</li>
   <li><strong>Snapshot pool.</strong> <code>BURSTGRID_SNAPSHOT_POOL_SIZE=4</code> keeps pre-booted microVM snapshots on each worker, so a job starts from a restore in a few milliseconds instead of a 150 ms cold boot. The pool refills in the background.</li>
   <li><strong>Per-repo limits.</strong> Cap concurrency per repo. Jobs over the cap queue rather than drop.

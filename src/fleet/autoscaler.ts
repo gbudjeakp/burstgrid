@@ -47,6 +47,13 @@ export interface TierFleet {
    */
   minIdleWorkers?: number;
   /**
+   * Free job slots to keep available in this fleet ahead of demand. When fewer are free (counting
+   * hosts still booting and subtracting queued jobs the fleet can host), new hosts launch before
+   * jobs arrive, so bursts start on warm capacity instead of waiting ~1 min for an EC2 boot.
+   * Idle hosts needed to hold this headroom are also exempt from scale-down. Default: 0.
+   */
+  warmFreeSlots?: number;
+  /**
    * Pre-baked GPU AMI ID to use instead of the Launch Template's default AMI.
    * Set this for gpu-ai fleets so workers boot with CUDA + ML frameworks pre-cached.
    */
@@ -159,7 +166,8 @@ export class Autoscaler {
    */
   private async scaleDownGlobal(): Promise<void> {
     const idleMs = Math.min(...this.fleets.map(f => (f.scaleDownAfterIdleSec ?? 300))) * 1_000;
-    const minIdle = Math.max(0, ...this.fleets.map(f => f.minIdleWorkers ?? 0));
+    const minIdle = Math.max(0, ...this.fleets.map(f =>
+      Math.max(f.minIdleWorkers ?? 0, Math.ceil((f.warmFreeSlots ?? 0) / f.slotsPerWorker))));
     const maxAgeSec = Math.min(...this.fleets.map(f => f.maxWorkerAgeSec ?? Infinity));
 
     const timedOut = this.pool.idleWorkers('', idleMs);
@@ -220,8 +228,6 @@ export class Autoscaler {
       const labels = j.labels.map(l => l.toLowerCase());
       return !labels.some(l => l === 'completed' || l === 'failed');
     });
-    if (pendingJobs.length === 0) return;
-
     const policy = this.pool.packingPolicy;
     const demands: PlaceableDemand[] = pendingJobs
       .map(j => ({ ...vmSizeFromLabels(j.labels), capLabels: j.labels.filter(l => !isSchedulerLabel(l)) }))
@@ -233,7 +239,7 @@ export class Autoscaler {
     }
 
     const unplaced = demands.filter(d => !placeOnSimHosts(hosts, d, policy));
-    if (unplaced.length === 0) return;
+    if (unplaced.length === 0 && !this.fleets.some(f => (f.warmFreeSlots ?? 0) > 0)) return;
 
     // Largest-instance fleets first → fewest instances needed to cover demand
     const sorted = [...this.fleets].sort(
@@ -262,6 +268,15 @@ export class Autoscaler {
     }
 
     for (const fleet of sorted) {
+      const warm = fleet.warmFreeSlots ?? 0;
+      if (warm > 0) {
+        const hostable = demands.filter(d => this.fleetCanHost(fleet, d)).length;
+        const free = this.pool.fleetFreeSlots(fleet.name)
+          + (this.activePendingCount(fleet.name) + (opened.get(fleet.name) ?? 0)) * fleet.slotsPerWorker;
+        const deficit = warm - Math.max(0, free - hostable);
+        const extra = Math.min(Math.ceil(deficit / fleet.slotsPerWorker), Math.max(0, this.remainingBudget(fleet) - (opened.get(fleet.name) ?? 0)));
+        if (deficit > 0 && extra > 0) opened.set(fleet.name, (opened.get(fleet.name) ?? 0) + extra);
+      }
       const count = opened.get(fleet.name) ?? 0;
       if (count > 0) await this.launchWorkers(count, fleet);
     }

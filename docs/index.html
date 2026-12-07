@@ -346,6 +346,14 @@ npx burstgrid worker      # terminal 2</code></pre>
 <p>Config lives in <code>burstgrid.config.yaml</code> (or <code>BURSTGRID_CONFIG</code>). Every key is camelCase and also settable by environment variable, with env taking precedence. <code>npx burstgrid env</code> lists everything with current values and secrets masked. Run <code>npx burstgrid doctor</code> before a real rollout.</p>
 <p>Authentication fails closed: the scheduler will not start without <code>BURSTGRID_WEBHOOK_SECRET</code> and <code>BURSTGRID_WORKER_TOKEN</code> (24+ characters). <code>BURSTGRID_INSECURE_DEV=true</code> relaxes this for local work and is ignored when <code>NODE_ENV=production</code>.</p>
 
+<h3 id="secrets">Where secrets come from</h3>
+<p>A <code>.env</code> file is optional and only a convenience for local use. BurstGrid reads plain environment variables, so you can supply secrets from whatever you already trust: OpenBao or Vault (<code>bao agent</code> templates or <code>bao kv get</code> into the environment), AWS SSM or Secrets Manager, SOPS (<code>sops exec-env</code>), or systemd credentials.</p>
+<p>For secrets that live in a file, set <code>&lt;NAME&gt;_FILE</code> instead of <code>&lt;NAME&gt;</code>. This works for any <code>BURSTGRID_*</code> or <code>GITHUB_*</code> variable, and a variable that is already set wins. The trailing newline is stripped.</p>
+<pre><code>BURSTGRID_WORKER_TOKEN_FILE=/run/secrets/worker-token
+BURSTGRID_WEBHOOK_SECRET_FILE=/run/secrets/webhook-secret
+GITHUB_PRIVATE_KEY_FILE=/run/secrets/github-app.pem</code></pre>
+<p>To use KMS, decrypt to a file at start (for example <code>aws kms decrypt</code> in an <code>ExecStartPre</code> that writes to <code>/run/secrets</code>) and point <code>_FILE</code> at it. Keep such files mode 600 and on tmpfs.</p>
+
 <h3>Scheduler</h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Variable</th><th>Description</th></tr></thead>
@@ -540,6 +548,7 @@ route53_zone_id       = "Z0123456789"</code></pre>
 <h2 id="scaling">Scaling and warm capacity</h2>
 <ul>
   <li><strong>Fleet ceiling.</strong> <code>maxWorkers</code> caps a fleet. Leave it unset for an automatic ceiling that follows demand and stops at your account's vCPU or spot quota, learned from launch errors and retried every 30 minutes.</li>
+  <li><strong>Warm headroom.</strong> <code>warmFreeSlots</code> keeps that many free slots in a fleet ahead of demand. Hosts launch before jobs arrive, so bursts skip the EC2 boot wait. Idle hosts holding the headroom are exempt from scale-down.</li>
   <li><strong>Scale-down.</strong> Idle workers terminate after 300 s. One warm standby per fleet is kept by default. Set <code>scaleDownAfterIdleSec: 0</code> on a fleet to scale to zero.</li>
   <li><strong>Snapshot pool.</strong> <code>BURSTGRID_SNAPSHOT_POOL_SIZE=4</code> keeps pre-booted microVM snapshots on each worker, so a job starts from a restore in a few milliseconds instead of a 150 ms cold boot. The pool refills in the background.</li>
   <li><strong>Per-repo limits.</strong> Cap concurrency per repo. Jobs over the cap queue rather than drop.

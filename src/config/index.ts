@@ -4,7 +4,7 @@ import { parse } from 'yaml';
 import { z } from 'zod';
 import type { TierFleet } from '../fleet/autoscaler.js';
 import type { GpuAmiProfile, RootfsImage } from '../types/index.js';
-import { loadDotEnv } from './env.js';
+import { loadDotEnv, loadSecretFiles } from './env.js';
 
 // ─── Zod schema (mirrors BurstGridConfig — validates YAML at startup) ─────────
 
@@ -27,6 +27,7 @@ const TierFleetSchema = z.object({
   scaleUpThreshold: z.number().int().nonnegative(),
   scaleDownAfterIdleSec: z.number().int().positive().optional(),
   minIdleWorkers: z.number().int().nonnegative().optional(),
+  warmFreeSlots: z.number().int().nonnegative().optional(),
   instanceVcpus: z.number().int().positive().optional(),
   instanceMemoryMiB: z.number().int().positive().optional(),
   gpuAmiId: z.string().optional(),
@@ -206,6 +207,7 @@ export interface BurstGridConfig {
 
 export function loadConfig(configPath?: string): BurstGridConfig {
   loadDotEnv();
+  loadSecretFiles();
   const filePath = configPath
     ?? process.env.BURSTGRID_CONFIG
     ?? process.env.BURSTGRID_CONFIG_PATH   // alias accepted for compatibility

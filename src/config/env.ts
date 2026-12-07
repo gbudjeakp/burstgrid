@@ -71,6 +71,27 @@ export function loadDotEnv(file = process.env.BURSTGRID_ENV_FILE ?? path.join(pr
   }
 }
 
+/**
+ * Resolves `<NAME>_FILE` into `<NAME>` for BURSTGRID_* and GITHUB_* variables, so secrets can come from a
+ * mounted file (OpenBao/Vault agent, KMS-decrypted file, Docker/Kubernetes secrets, systemd credentials)
+ * instead of the environment. A variable that is already set wins. Returns the names it filled in.
+ */
+export function loadSecretFiles(env: NodeJS.ProcessEnv = process.env): string[] {
+  const loaded: string[] = [];
+  for (const [key, file] of Object.entries(env)) {
+    if (!file || !/^(BURSTGRID|GITHUB)_[A-Z0-9_]+_FILE$/.test(key)) continue;
+    const name = key.slice(0, -'_FILE'.length);
+    if (env[name]) continue;
+    try {
+      env[name] = fs.readFileSync(file, 'utf-8').replace(/\r?\n$/, '');
+      loaded.push(name);
+    } catch (err) {
+      console.warn(`[config] could not read ${key}=${file}:`, err instanceof Error ? err.message : err);
+    }
+  }
+  return loaded;
+}
+
 export function maskSecret(value: string): string {
   return value.length <= 8 ? '****' : `${value.slice(0, 2)}****${value.slice(-2)}`;
 }

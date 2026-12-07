@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { insecureDevMode, secretProblems } from '../security.js';
-import { maskSecret, upsertEnvText, ENV_CATALOG } from '../env.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { maskSecret, upsertEnvText, ENV_CATALOG, loadSecretFiles } from '../env.js';
 
 const GOOD = 'a'.repeat(32);
 
@@ -49,5 +52,24 @@ describe('env helpers', () => {
     expect(names).toContain('BURSTGRID_WEBHOOK_SECRET');
     expect(names).toContain('BURSTGRID_WORKER_TOKEN');
     expect(new Set(names).size).toBe(names.length);
+  });
+});
+
+describe('loadSecretFiles', () => {
+  it('reads <NAME>_FILE into <NAME> without overriding a set value', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bg-secret-'));
+    const file = path.join(dir, 'token');
+    fs.writeFileSync(file, `${GOOD}\n`);
+    const env: NodeJS.ProcessEnv = {
+      BURSTGRID_WORKER_TOKEN_FILE: file,
+      BURSTGRID_WEBHOOK_SECRET_FILE: file,
+      BURSTGRID_WEBHOOK_SECRET: 'already-set',
+      UNRELATED_FILE: file,
+    };
+    expect(loadSecretFiles(env)).toEqual(['BURSTGRID_WORKER_TOKEN']);
+    expect(env.BURSTGRID_WORKER_TOKEN).toBe(GOOD);
+    expect(env.BURSTGRID_WEBHOOK_SECRET).toBe('already-set');
+    expect(env.UNRELATED).toBeUndefined();
+    fs.rmSync(dir, { recursive: true });
   });
 });

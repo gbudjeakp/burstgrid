@@ -331,3 +331,31 @@ describe('Autoscaler disruption budget + expiration', () => {
     autoscaler.stop();
   });
 });
+
+describe('Autoscaler warm headroom', () => {
+  const evaluate = (a: Autoscaler) => (a as unknown as { evaluate(): Promise<void> }).evaluate();
+  const pendingOf = (a: Autoscaler) => (a as unknown as { activePendingCount(n: string): number }).activePendingCount('test');
+
+  it('launches hosts for warmFreeSlots with an empty queue', async () => {
+    const a = new Autoscaler(new WorkerPool(), makeQueue(0), [{ ...FLEET, warmFreeSlots: 8 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(2); // 8 slots / 4 per host
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(2); // booting hosts count toward headroom
+    a.stop();
+  });
+
+  it('adds headroom on top of queued demand and respects maxWorkers', async () => {
+    const a = new Autoscaler(new WorkerPool(), makeQueue(4), [{ ...FLEET, warmFreeSlots: 8, maxWorkers: 2 }], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(2);
+    a.stop();
+  });
+
+  it('launches nothing without warmFreeSlots and an empty queue', async () => {
+    const a = new Autoscaler(new WorkerPool(), makeQueue(0), [FLEET], 30_000);
+    await evaluate(a);
+    expect(pendingOf(a)).toBe(0);
+    a.stop();
+  });
+});

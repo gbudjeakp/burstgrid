@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.17.0](https://github.com/gbudjeakp/burstgrid/compare/v1.16.0...v1.17.0) (2026-12-20)
+
+
+### Features
+
+* multi-replica scheduler, just-in-time runners and instant scale-up ([#66](https://github.com/gbudjeakp/burstgrid/issues/66)) ([bbfedba](https://github.com/gbudjeakp/burstgrid/commit/bbfedba85c948dc4160711474f65a4ecd645c11d))
+
 ## [1.16.0](https://github.com/gbudjeakp/burstgrid/compare/v1.15.2...v1.16.0) (2026-12-04)
 
 

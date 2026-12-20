@@ -1,21 +1,20 @@
-import { Redis } from 'ioredis';
-import { createRedisClient, RedisQueueBackend, RedisWorkerRegistryBackend } from './redis.js';
+import crypto from 'node:crypto';
+import { createRedisClient, RedisQueueBackend } from './redis.js';
 import { SQSJobPoller } from './sqs.js';
 import { DynamoDBJobHistory } from './dynamodb.js';
 import type { IJobHistoryBackend } from './types.js';
 import type { JobQueue } from '../scheduler/queue.js';
 import { logEvent } from '../telemetry/index.js';
 
-export type { IQueueBackend, IWorkerRegistryBackend, IJobHistoryBackend, JobEvent, WorkerSnapshot } from './types.js';
-export { RedisQueueBackend, RedisWorkerRegistryBackend } from './redis.js';
+export type { IJobHistoryBackend, JobEvent, WorkerSnapshot } from './types.js';
+export { RedisQueueBackend } from './redis.js';
 export { SQSJobPoller } from './sqs.js';
 export { DynamoDBJobHistory } from './dynamodb.js';
 
 export interface ActiveBackends {
   sqsPoller?:      SQSJobPoller;
   jobHistory?:     IJobHistoryBackend;
-  redisQueue?:     RedisQueueBackend;
-  redisWorkers?:   RedisWorkerRegistryBackend;
+  redis?:          RedisQueueBackend;
   close():         Promise<void>;
 }
 
@@ -24,7 +23,7 @@ export interface ActiveBackends {
  *
  * | Variable                    | Effect                                     |
  * |-----------------------------|---------------------------------------------|
- * | BURSTGRID_REDIS_URL         | Redis queue durability + worker registry    |
+ * | BURSTGRID_REDIS_URL         | Shared queue + state; run many replicas     |
  * | BURSTGRID_SQS_QUEUE_URL     | Poll SQS for incoming jobs                 |
  * | BURSTGRID_SQS_REGION        | SQS region (falls back to AWS_REGION)       |
  * | BURSTGRID_DYNAMODB_TABLE    | Write job lifecycle events to DynamoDB      |
@@ -40,19 +39,13 @@ export function createBackends(queue: JobQueue): ActiveBackends {
     AWS_REGION = 'us-east-1',
   } = process.env;
 
-  let redisQueue:   RedisQueueBackend | undefined;
-  let redisWorkers: RedisWorkerRegistryBackend | undefined;
+  let redis:        RedisQueueBackend | undefined;
   let sqsPoller:    SQSJobPoller | undefined;
   let jobHistory:   IJobHistoryBackend | undefined;
-  const redisClients: Redis[] = [];
 
   if (BURSTGRID_REDIS_URL) {
-    const qRedis = createRedisClient(BURSTGRID_REDIS_URL);
-    const wRedis = createRedisClient(BURSTGRID_REDIS_URL);
-    redisClients.push(qRedis, wRedis);
-    redisQueue   = new RedisQueueBackend(qRedis);
-    redisWorkers = new RedisWorkerRegistryBackend(wRedis);
-    logEvent('backends', 'info', 'Redis enabled — queue durability + worker registry');
+    redis = new RedisQueueBackend(createRedisClient(BURSTGRID_REDIS_URL), crypto.randomUUID());
+    logEvent('backends', 'info', `Redis enabled — shared queue, replica ${redis.replicaId}`);
   }
 
   if (BURSTGRID_SQS_QUEUE_URL) {
@@ -72,15 +65,13 @@ export function createBackends(queue: JobQueue): ActiveBackends {
   }
 
   return {
-    redisQueue,
-    redisWorkers,
+    redis,
     sqsPoller,
     jobHistory,
     async close() {
       sqsPoller?.stop();
       await Promise.allSettled([
-        redisQueue?.close(),
-        redisWorkers?.close(),
+        redis?.close(),
         jobHistory?.close(),
       ]);
     },

@@ -7,6 +7,9 @@ import { SnapshotPool } from './snapshot-pool.js';
 import { recordJobDuration, logEvent } from '../telemetry/index.js';
 import { imdsGet } from './detect.js';
 
+const STATUS_ATTEMPTS = 4;
+const STATUS_RETRY_MS = 500;
+
 export interface AgentConfig {
   schedulerUrl: string;
   workerId: string;
@@ -47,6 +50,8 @@ export interface AgentConfig {
   useJailer?: boolean;
   /** SSH public key injected for debug access into every VM this worker boots; requires sshd in the rootfs image. */
   sshPublicKey?: string;
+  /** Shut a VM down if GitHub gives its runner no job for this long, e.g. the job was cancelled. 0 = never. */
+  runnerIdleTimeoutMs?: number;
 }
 
 export class WorkerAgent {
@@ -60,6 +65,7 @@ export class WorkerAgent {
   private snapshotPool: SnapshotPool | null = null;
   // Each index maps to an isolated runner directory; pop on acquire, push on release.
   private freeSlotIndices: number[];
+  private readonly runningJobs = new Set<string>();
 
   isReady(): boolean { return this.registered && this.streamConnected; }
 
@@ -125,6 +131,8 @@ export class WorkerAgent {
       totalVcpus: this.cfg.totalVcpus,
       totalMemoryMiB: this.cfg.totalMemoryMiB,
       capabilities: this.cfg.capabilities,
+      // Not on the kernel command line (too large), nor with a patched runner, whose auto-update only config.sh can disable.
+      jitRunners: this.cfg.mode !== 'process' && this.cfg.secretDelivery !== 'cmdline' && !this.cfg.cacheResultsUrl,
     };
     await this.post('/v1/workers/register', reg);
     this.registered = true;
@@ -138,6 +146,7 @@ export class WorkerAgent {
       usedSlots: this.usedSlots,
       freeVcpus: this.cfg.totalVcpus - this.usedVcpus,
       freeMemoryMiB: this.cfg.totalMemoryMiB - this.usedMemoryMiB,
+      jobIds: [...this.runningJobs],
     };
     await this.post(`/v1/workers/${this.cfg.workerId}/heartbeat`, hb).catch(err =>
       logEvent('agent', 'warn', 'heartbeat failed', err),
@@ -151,6 +160,7 @@ export class WorkerAgent {
       try {
         await this.connectStream(signal);
         delay = 1_000; // reset backoff on clean disconnect
+        if (!signal.aborted) await sleep(100); // the scheduler closed it, usually to move us to another replica
       } catch (err) {
         if (signal.aborted) return;
         logEvent('agent', 'warn', `stream error, reconnecting in ${delay}ms`, err);
@@ -204,6 +214,7 @@ export class WorkerAgent {
 
   private async runJob(job: JobAssignment): Promise<void> {
     const jobStart = Date.now();
+    this.runningJobs.add(job.jobId);
     this.usedVcpus += job.vcpus;
     this.usedMemoryMiB += job.memoryMiB;
     const slotIndex = this.freeSlotIndices.pop() ?? 0;
@@ -231,23 +242,31 @@ export class WorkerAgent {
       slotIndex,
       useJailer: this.cfg.useJailer,
       sshPublicKey: this.cfg.sshPublicKey,
+      runnerIdleTimeoutMs: this.cfg.runnerIdleTimeoutMs,
     });
 
+    let outcome = Status.Completed;
+    let error: string | undefined;
+    let reported: Promise<void> | undefined;
     try {
-      await slot.start(job.runnerToken, job.labels);
-      await this.reportStatus(job.jobId, Status.Running);
+      await slot.start(job.runnerToken, job.labels, job.jitConfig);
+      reported = this.reportStatus(job.jobId, Status.Running);
       await slot.wait();
-      await this.reportStatus(job.jobId, Status.Completed);
     } catch (err) {
-      await this.reportStatus(job.jobId, Status.Failed, String(err));
+      outcome = Status.Failed;
+      error = String(err);
     } finally {
       await slot.destroy().catch(err => logEvent('agent', 'warn', 'slot cleanup error', err));
       this.freeSlotIndices.push(slotIndex);
+      this.runningJobs.delete(job.jobId);
       this.usedSlots--;
       this.usedVcpus -= job.vcpus;
       this.usedMemoryMiB -= job.memoryMiB;
       recordJobDuration(Date.now() - jobStart, job.tier);
     }
+    // Last, because the scheduler reuses the capacity as soon as it hears the job is over.
+    await reported; // keep reports in order
+    await this.reportStatus(job.jobId, outcome, error);
   }
 
   /** Notify the scheduler to immediately requeue all inflight jobs for this worker. */
@@ -259,9 +278,19 @@ export class WorkerAgent {
 
   private async reportStatus(jobId: string, status: JobStatus, error?: string): Promise<void> {
     const body: JobUpdate = { jobId, workerId: this.cfg.workerId, status, error };
-    await this.post(`/v1/jobs/${jobId}/status`, body).catch(err =>
-      logEvent('agent', 'warn', 'status report failed', err),
-    );
+    // A lost report leaves the job looking alive, so ride out a scheduler restart or failover.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.post(`/v1/jobs/${jobId}/status`, body);
+        return;
+      } catch (err) {
+        if (attempt === STATUS_ATTEMPTS) {
+          logEvent('agent', 'warn', 'status report failed', err);
+          return;
+        }
+        await sleep(STATUS_RETRY_MS * 2 ** (attempt - 1));
+      }
+    }
   }
 
   private async post(path: string, body: unknown): Promise<void> {

@@ -18,6 +18,8 @@ export interface VMConfig {
   vcpus: number;
   runnerToken: string;
   runnerLabels: string;
+  /** Just-in-time runner config (MMDS delivery only: it is far larger than a kernel command line allows). */
+  jitConfig?: string;
   /** Full job ID (not just the truncated vmId) — tags shipped console log lines so they're findable per-job. */
   jobId?: string;
   /** Worker host ID — tags shipped console log lines so they're findable per-worker. */
@@ -76,6 +78,18 @@ export interface VMConfig {
    * the boot args since the kernel cmdline parser splits on spaces.
    */
   sshPublicKey?: string;
+  /** Stop the VM if its runner is registered but gets no job for this long. 0 or unset = never. */
+  runnerIdleTimeoutMs?: number;
+}
+
+async function copySparse(from: string, to: string): Promise<void> {
+  const cp = spawn('cp', ['--sparse=always', from, to], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  cp.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+  await new Promise<void>((resolve, reject) => {
+    cp.on('error', reject);
+    cp.on('close', code => (code === 0 ? resolve() : reject(new Error(`Failed to create rootfs sparse copy: ${stderr || `cp exited ${code}`}`))));
+  });
 }
 
 export interface SnapshotPaths {
@@ -96,6 +110,9 @@ export class FirecrackerVM {
   private readonly jailed: boolean;
   private readonly chrootDir: string | null;
   private resourceSampleTimer: NodeJS.Timeout | null = null;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private gotJob = false;
+  private idledOut = false;
 
   constructor(private readonly cfg: VMConfig) {
     this.jailed = cfg.useJailer ?? false;
@@ -130,10 +147,8 @@ export class FirecrackerVM {
     // causes ext4 journal corruption and kernel panics. We use a sparse copy so only the
     // actually-written blocks consume disk space (the ~138 MB of real content in a 3 GB image).
     const copyDest = path.join(this.sockDir, 'rootfs.img');
-    const cpResult = spawnSync('cp', ['--sparse=always', this.cfg.rootfsPath, copyDest]);
-    if (cpResult.status !== 0) {
-      throw new Error(`Failed to create rootfs sparse copy: ${cpResult.stderr?.toString() ?? 'unknown error'}`);
-    }
+    // Async: a synchronous copy would freeze the agent's heartbeats and every other VM start on this host.
+    await copySparse(this.cfg.rootfsPath, copyDest);
     this.rootfsCopy = copyDest;
 
     this.setupTap();
@@ -167,7 +182,7 @@ export class FirecrackerVM {
     this.startResourceSampling();
 
     this.exitPromise = new Promise((resolve, reject) => {
-      this.proc!.on('exit', code => (code === 0 ? resolve() : reject(new Error(`firecracker exited ${code}`))));
+      this.proc!.on('exit', code => (code === 0 || this.idledOut ? resolve() : reject(new Error(`firecracker exited ${code}`))));
       this.proc!.on('error', reject);
     });
     // Prevent unhandled-rejection crash if boot() throws before wait() is ever called
@@ -177,7 +192,7 @@ export class FirecrackerVM {
     await this.waitForSocket(5_000);
     await this.configure();
     // Scrub the token from heap — it has already been transmitted to the Firecracker API socket
-    Object.assign(this.cfg, { runnerToken: '' });
+    Object.assign(this.cfg, { runnerToken: '', jitConfig: undefined });
     await this.apiPut('/actions', { action_type: 'InstanceStart' });
     const elapsed = Date.now() - bootStart;
     recordVmBootDuration(elapsed);
@@ -203,7 +218,7 @@ export class FirecrackerVM {
     vm.attachConsoleCapture(vm.proc);
     vm.startResourceSampling();
     vm.exitPromise = new Promise((resolve, reject) => {
-      vm.proc!.on('exit', code => (code === 0 ? resolve() : reject(new Error(`firecracker exited ${code}`))));
+      vm.proc!.on('exit', code => (code === 0 || vm.idledOut ? resolve() : reject(new Error(`firecracker exited ${code}`))));
       vm.proc!.on('error', reject);
     });
     vm.exitPromise.catch(() => {});
@@ -220,6 +235,7 @@ export class FirecrackerVM {
   /** Save a full memory snapshot of this VM (pauses VM). */
   async createSnapshot(paths: SnapshotPaths): Promise<void> {
     await fs.mkdir(path.dirname(paths.snapshotPath), { recursive: true });
+    await this.apiPatch('/vm', { state: 'Paused' }); // Firecracker only snapshots paused VMs
     await this.apiPut('/snapshot/create', {
       snapshot_type: 'Full',
       snapshot_path: paths.snapshotPath,
@@ -229,14 +245,15 @@ export class FirecrackerVM {
 
   /** Inject runner token and labels via MMDS so a paused (snapshot-restored) VM can resume. */
   async injectMmdsToken(runnerToken: string, runnerLabels: string): Promise<void> {
-    await this.apiPatch('/mmds', {
+    // PUT, not PATCH: snapshots don't carry the MMDS contents, and PATCH needs existing ones.
+    await this.apiPut('/mmds', {
       latest: { 'meta-data': this.mmdsMetadata(runnerToken, runnerLabels) },
     });
   }
 
   /** Resume a paused VM (after snapshot load or after createSnapshot). */
   async resume(): Promise<void> {
-    await this.apiPut('/actions', { action_type: 'Resume' });
+    await this.apiPatch('/vm', { state: 'Resumed' });
   }
 
   async wait(): Promise<void> {
@@ -246,6 +263,7 @@ export class FirecrackerVM {
 
   async shutdown(): Promise<void> {
     if (this.resourceSampleTimer) clearInterval(this.resourceSampleTimer);
+    if (this.idleTimer) clearTimeout(this.idleTimer);
     this.proc?.kill('SIGKILL');
     // Jailed chroots may contain files owned by jailerUid/jailerGid rather than our own process,
     // hence sudo — matches how the rest of vm-init.sh / userdata already assumes root on workers.
@@ -283,10 +301,31 @@ export class FirecrackerVM {
       for (const line of lines) {
         process.stdout.write(`[vm ${this.cfg.vmId}/${stream}] ${line}\n`);
         logVmLine(attrs, line);
+        this.watchRunner(line);
       }
     };
     proc.stdout?.on('data', (chunk: Buffer) => forward(chunk, 'stdout'));
     proc.stderr?.on('data', (chunk: Buffer) => forward(chunk, 'stderr'));
+  }
+
+  /**
+   * Follows the runner's own console messages. The clock only starts once the runner says it is
+   * waiting, so an image that doesn't print these lines is never stopped early.
+   */
+  private watchRunner(line: string): void {
+    const timeoutMs = this.cfg.runnerIdleTimeoutMs ?? 0;
+    if (timeoutMs <= 0 || this.gotJob) return;
+    if (line.includes('Running job:')) {
+      this.gotJob = true;
+      if (this.idleTimer) clearTimeout(this.idleTimer);
+    } else if (!this.idleTimer && line.includes('Listening for Jobs')) {
+      this.idleTimer = setTimeout(() => {
+        logEvent('firecracker', 'warn', `${this.cfg.vmId}: no job after ${Math.round(timeoutMs / 1_000)}s (cancelled, or taken by another runner), stopping VM`);
+        this.idledOut = true;
+        this.proc?.kill('SIGKILL');
+      }, timeoutMs);
+      this.idleTimer.unref();
+    }
   }
 
   /**
@@ -353,7 +392,6 @@ export class FirecrackerVM {
         boot_args: `${bootBase} MMDS_MODE=1 GUEST_IP=${this.guestIp} GATEWAY=${this.hostIp}${this.cfg.dnsServers?.length ? ` DNS_SERVERS=${this.cfg.dnsServers.join(',')}` : ''}`,
       });
       // Pre-populate MMDS with empty token so guest poll doesn't 404 on first request
-      await this.apiPut('/mmds/config', { ipv4_address: '169.254.169.254', network_interfaces: [] });
       await this.apiPut('/mmds', {
         latest: { 'meta-data': this.cfg.mmdsMode ? this.mmdsMetadata('', '') : this.mmdsMetadata(this.cfg.runnerToken, this.cfg.runnerLabels) },
       });
@@ -393,6 +431,10 @@ export class FirecrackerVM {
       guest_mac: `AA:FC:00:00:00:${String(this.cfg.slotIndex ?? 0).padStart(2, '0')}`,
       host_dev_name: this.tapName,
     });
+    // After the interface: Firecracker rejects an MMDS config that names no existing interface.
+    if (useMmds) {
+      await this.apiPut('/mmds/config', { ipv4_address: '169.254.169.254', network_interfaces: ['eth0'] });
+    }
     // Vsock device — guest CID 3; processes inside the VM can reach the host
     // OTel Collector at vsock CID 2 (VMADDR_CID_HOST), port 4317/4318
     await this.apiPut('/vsock', {
@@ -427,6 +469,7 @@ export class FirecrackerVM {
     return {
       'runner-token': runnerToken,
       'runner-labels': runnerLabels,
+      'runner-jit-config': this.cfg.jitConfig ?? '',
       'runner-repo-url': this.cfg.runnerUrl ?? this.cfg.repoUrl ?? '',
       'registry-mirror': this.cfg.registryMirror ?? '',
       'dns-servers': this.cfg.dnsServers?.join(',') ?? '',

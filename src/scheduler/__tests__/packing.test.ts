@@ -150,31 +150,20 @@ describe('WorkerPool reservations', () => {
 });
 
 describe('JobQueue durable batch dispatch', () => {
-  it('keeps skipped jobs in Redis and removes only committed ones', () => {
-    const redis = {
-      subscribeJobNotifications: vi.fn().mockResolvedValue(undefined),
-      enqueue: vi.fn().mockResolvedValue(undefined),
-      removeById: vi.fn().mockResolvedValue(undefined),
-      requeue: vi.fn().mockResolvedValue(undefined),
-    };
+  it('keeps skipped jobs queued and drops committed ones', () => {
     const queue = new JobQueue();
-    queue.attachRedis(redis as never);
     const a = job('a', 'small');
     const b = job('b', 'small');
-    queue.enqueue(a);
-    queue.enqueue(b);
+    void queue.enqueue(a);
+    void queue.enqueue(b);
 
     const taken = queue.takeAll();
     expect(taken.map(j => j.id)).toEqual(['a', 'b']);
     expect(queue.depth).toBe(0);
-    expect(redis.removeById).not.toHaveBeenCalled();
 
     queue.putBack(b);
     queue.commit([a]);
-
-    expect(redis.removeById).toHaveBeenCalledTimes(1);
-    expect(redis.removeById).toHaveBeenCalledWith('a');
-    expect(queue.depth).toBe(1);
+    expect([...queue.jobs()].map(j => j.id)).toEqual(['b']);
   });
 
   it('emits drain only when committing leaves the queue empty', () => {

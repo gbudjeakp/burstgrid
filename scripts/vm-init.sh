@@ -69,55 +69,59 @@ ACTIONS_CACHE_URL="$(extract ACTIONS_CACHE_URL)"
 ACTIONS_RUNTIME_URL="$(extract ACTIONS_RUNTIME_URL)"
 ACTIONS_RUNTIME_TOKEN="$(extract ACTIONS_RUNTIME_TOKEN)"
 
+# ── Network ───────────────────────────────────────────────────────────────────
+# Before MMDS: its address is only reachable once eth0 is up.
+if [ -n "$GUEST_IP" ] && [ -n "$GATEWAY" ]; then
+  ip addr add "${GUEST_IP}/30" dev eth0 2>/dev/null || true
+  ip link set eth0 up
+  ip route add default via "$GATEWAY"
+  ip route add 169.254.169.254/32 dev eth0 2>/dev/null || true
+  # ECS credentials address; the worker host answers on it (see src/worker/credentials-server.ts)
+  ip route add 169.254.170.2/32 via "$GATEWAY" 2>/dev/null || true
+fi
+
 mmds_get() {
   curl -fsS --connect-timeout 1 --max-time 2 "http://169.254.169.254/latest/meta-data/$1" 2>/dev/null || true
 }
 
 if [ "$MMDS_MODE" = "1" ]; then
   i=0
-  while [ $i -lt 120 ]; do
+  while [ $i -lt 600 ]; do
     RUNNER_TOKEN="$(mmds_get runner-token)"
-    RUNNER_LABELS="$(mmds_get runner-labels)"
-    RUNNER_REPO_URL="$(mmds_get runner-repo-url)"
-    REGISTRY_MIRROR="$(mmds_get registry-mirror)"
-    ACTIONS_CACHE_URL="$(mmds_get actions-cache-url)"
-    ACTIONS_RUNTIME_URL="$(mmds_get actions-runtime-url)"
-    ACTIONS_RUNTIME_TOKEN="$(mmds_get actions-runtime-token)"
-    SSH_PUBKEY="$(mmds_get ssh-public-key-b64)"
-    DNS_SERVERS="$(mmds_get dns-servers)"
-    GUEST_ENV="$(mmds_get guest-env)"
-    AWS_CREDS_URI="$(mmds_get aws-creds-uri)"
-    AWS_CREDS_TOKEN="$(mmds_get aws-creds-token)"
-    AWS_REGION="$(mmds_get aws-region)"
-    ACTIONS_RESULTS_URL="$(mmds_get actions-results-url)"
-    [ -n "$RUNNER_TOKEN" ] && [ -n "$RUNNER_REPO_URL" ] && break
-    sleep 0.25
+    [ -n "$RUNNER_TOKEN" ] && break
+    sleep 0.05
     i=$((i+1))
   done
+  RUNNER_JIT_CONFIG="$(mmds_get runner-jit-config)"
+  RUNNER_LABELS="$(mmds_get runner-labels)"
+  RUNNER_REPO_URL="$(mmds_get runner-repo-url)"
+  REGISTRY_MIRROR="$(mmds_get registry-mirror)"
+  ACTIONS_CACHE_URL="$(mmds_get actions-cache-url)"
+  ACTIONS_RUNTIME_URL="$(mmds_get actions-runtime-url)"
+  ACTIONS_RUNTIME_TOKEN="$(mmds_get actions-runtime-token)"
+  SSH_PUBKEY="$(mmds_get ssh-public-key-b64)"
+  DNS_SERVERS="$(mmds_get dns-servers)"
+  GUEST_ENV="$(mmds_get guest-env)"
+  AWS_CREDS_URI="$(mmds_get aws-creds-uri)"
+  AWS_CREDS_TOKEN="$(mmds_get aws-creds-token)"
+  AWS_REGION="$(mmds_get aws-region)"
+  ACTIONS_RESULTS_URL="$(mmds_get actions-results-url)"
 fi
 
 if [ -z "$RUNNER_TOKEN" ]; then
-  echo "[init] ERROR: RUNNER_TOKEN not found in /proc/cmdline" >&2
+  echo "[init] ERROR: no runner token in MMDS or /proc/cmdline" >&2
   halt -f
 fi
 
 if [ -z "$RUNNER_REPO_URL" ]; then
-  echo "[init] ERROR: RUNNER_REPO_URL not found in /proc/cmdline" >&2
+  echo "[init] ERROR: no runner URL in MMDS or /proc/cmdline" >&2
   halt -f
 fi
 
-# ── Network ───────────────────────────────────────────────────────────────────
-if [ -n "$GUEST_IP" ] && [ -n "$GATEWAY" ]; then
-  ip addr add "${GUEST_IP}/30" dev eth0 2>/dev/null || true
-  ip link set eth0 up
-  ip route add default via "$GATEWAY"
-  # ECS credentials address; the worker host answers on it (see src/worker/credentials-server.ts)
-  ip route add 169.254.170.2/32 via "$GATEWAY" 2>/dev/null || true
-  : > /etc/resolv.conf
-  for ns in $(echo "${DNS_SERVERS:-8.8.8.8,8.8.4.4}" | tr ',' ' '); do
-    echo "nameserver $ns" >> /etc/resolv.conf
-  done
-fi
+: > /etc/resolv.conf
+for ns in $(echo "${DNS_SERVERS:-8.8.8.8,8.8.4.4}" | tr ',' ' '); do
+  echo "nameserver $ns" >> /etc/resolv.conf
+done
 
 # ── Optional: operator-defined environment (worker.guestEnv) ──────────────────
 # Lets any cache or tool be configured (NIX_CONFIG, GOPROXY, npm registry, ...). Format:
@@ -165,19 +169,23 @@ if command -v dockerd >/dev/null 2>&1; then
           --iptables=false \
           --log-level=warn > /tmp/dockerd.log 2>&1 &
   DOCKER_PID=$!
-  # Wait for Docker socket to be ready (up to 15s)
+  # Manual NAT for containers since Docker's iptables are disabled
+  iptables -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE 2>/dev/null || true
+fi
+
+# Docker starts while the runner registers; call this before the runner can take a job.
+# dockerd opens its socket early and holds requests until it is ready, so the socket is enough.
+wait_for_docker() {
+  [ -n "${DOCKER_PID:-}" ] || return 0
   i=0
-  while [ ! -S /var/run/docker.sock ] && [ $i -lt 30 ]; do
-    sleep 0.5; i=$((i+1))
+  while [ ! -S /var/run/docker.sock ] && [ $i -lt 300 ]; do
+    sleep 0.05; i=$((i+1))
   done
   if [ ! -S /var/run/docker.sock ]; then
     echo "[init] WARN: dockerd (overlay2) not ready; log:" >&2
     cat /tmp/dockerd.log >&2
-  else
-    # Manual NAT for containers since Docker's iptables are disabled
-    iptables -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE 2>/dev/null || true
   fi
-fi
+}
 
 # ── Configure and run the GitHub Actions runner ───────────────────────────────
 RUNNER_DIR="${RUNNER_DIR:-/opt/actions-runner}"
@@ -213,10 +221,10 @@ if [ -n "$AWS_CREDS_URI" ] && [ -n "$AWS_CREDS_TOKEN" ]; then
   fi
 fi
 
-# Derive a unique runner name from the guest IP (guaranteed unique per-slot).
-# Falls back to a random hex string if GUEST_IP is not set.
-_ip_tag="$(echo "${GUEST_IP:-}" | tr '.' '-')"
-RUNNER_NAME="burstgrid-${_ip_tag:-$(dd if=/dev/urandom bs=4 count=1 2>/dev/null | od -A n -t x4 | tr -d ' \n')}"
+# Guest IPs repeat on every host, so the name also needs a random part: with --replace, a second
+# runner of the same name would unregister the first.
+_ip_tag="$(echo "${GUEST_IP:-vm}" | tr '.' '-')"
+RUNNER_NAME="burstgrid-${_ip_tag}-$(od -A n -N 4 -t x4 /dev/urandom | tr -d ' \n')"
 
 # External cache v2 server: the stock runner overwrites ACTIONS_RESULTS_URL with GitHub's endpoint on
 # every job. Renaming that string in Runner.Worker.dll (UTF-16) to ACTIONS_RESULTS_ORL makes the runner
@@ -235,6 +243,13 @@ if [ -n "$ACTIONS_RESULTS_URL" ]; then
     echo "[init] WARN: could not patch runner for external cache; using GitHub's cache" >&2
     unset ACTIONS_RESULTS_URL
   fi
+fi
+
+# Just-in-time config: GitHub already registered this runner, so there is nothing to configure.
+if [ -n "${RUNNER_JIT_CONFIG:-}" ]; then
+  wait_for_docker
+  ./run.sh --jitconfig "$RUNNER_JIT_CONFIG" || true
+  halt -f
 fi
 
 # Register as an ephemeral runner — removed automatically after one job.
@@ -257,6 +272,7 @@ if [ ! -f ".runner" ]; then
   halt -f
 fi
 
+wait_for_docker
 ./run.sh
 
 # ── Tear down and halt ────────────────────────────────────────────────────────

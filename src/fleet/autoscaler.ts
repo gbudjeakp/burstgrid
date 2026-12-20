@@ -5,12 +5,14 @@ import {
   type _InstanceType,
   type InstanceMarketOptionsRequest,
 } from '@aws-sdk/client-ec2';
-import type { WorkerPool } from '../scheduler/worker-pool.js';
+import type { FleetView, WorkerPool } from '../scheduler/worker-pool.js';
+import type { ClusterCoordinator } from '../scheduler/cluster.js';
+import { normalizeLabel } from '../scheduler/labels.js';
 import type { JobQueue } from '../scheduler/queue.js';
-import { VM_SIZES, vmSizeFromLabels } from '../types/index.js';
+import { VM_SIZES, vmSizeFromLabels, type Job } from '../types/index.js';
 import { logEvent, recordWorkerLaunchFailure } from '../telemetry/index.js';
 import {
-  dominantSize, hasAll, isSchedulerLabel, placeOnSimHosts,
+  dominantSize, hasAll, placeOnSimHosts,
   type PlaceableDemand, type SimHost,
 } from '../scheduler/packing.js';
 
@@ -23,6 +25,12 @@ const QUOTA_RETRY_MS = 30 * 60 * 1_000;
 /** Arrival-rate window and the host boot time that headroom must cover. */
 const ARRIVAL_WINDOW_MS = 5 * 60 * 1_000;
 const BOOT_LEAD_SEC = 90;
+/** Queued jobs one scale-up pass plans for. Bounds how fast a runaway workflow can spend money. */
+export const DEFAULT_MAX_SCALE_UP_JOBS = 500;
+/** Instances per RunInstances call. */
+const LAUNCH_BATCH = 50;
+/** Wait this long after a job finds no room, so a burst is planned together and slots about to free up can take it. */
+const STARVED_DELAY_MS = 1_000;
 
 export interface TierFleet {
   /** Human-readable name for logging (e.g. 'standard', 'large', 'xlarge'). */
@@ -130,13 +138,23 @@ export class Autoscaler {
   // 'type|subnet|market' → expiry timestamp for pools that recently reported no capacity
   private readonly capacityCooldown = new Map<string, number>();
   private readonly warnedUnservable = new Set<string>();
+  private running: Promise<void> | null = null;
+  private runAgain = false;
+  private scaleDownDue = false;
+  private starvedTimer: NodeJS.Timeout | null = null;
+  private cluster?: ClusterCoordinator;
+  /** The workers to plan against: this scheduler's own, or every replica's in a cluster. */
+  private view: FleetView;
 
   constructor(
     private readonly pool: WorkerPool,
     private readonly queue: JobQueue,
     private readonly fleets: TierFleet[],
     private readonly evaluationIntervalMs = 30_000,
+    private readonly maxScaleUpJobs = DEFAULT_MAX_SCALE_UP_JOBS,
   ) {
+    this.view = pool;
+    for (const f of fleets) pool.reserveLabels(f.capabilities ?? []);
     this.ec2 = new EC2Client({});
   }
 
@@ -150,11 +168,73 @@ export class Autoscaler {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.starvedTimer) clearTimeout(this.starvedTimer);
+    this.starvedTimer = null;
   }
 
-  private async evaluate(): Promise<void> {
-    await this.scaleDownGlobal();
+  /**
+   * With several scheduler replicas, only the leader scales up, and it plans for all of them. Each replica
+   * scales down its own workers, since only it knows for certain that they are idle.
+   */
+  attachCluster(cluster: ClusterCoordinator): void {
+    this.cluster = cluster;
+  }
+
+  /** Scales up shortly, without waiting for the timer. Call when a job finds no host with room. */
+  requestCapacity(): void {
+    this.starvedTimer ??= setTimeout(() => {
+      this.starvedTimer = null;
+      void this.run();
+    }, STARVED_DELAY_MS).unref();
+  }
+
+  private evaluate(): Promise<void> {
+    this.scaleDownDue = true;
+    return this.run();
+  }
+
+  /**
+   * Runs one pass. Passes never overlap: launching many hosts can outlast the timer, and a second pass
+   * would not see the first one's launches and order the same hosts again.
+   */
+  private run(): Promise<void> {
+    if (this.running) {
+      this.runAgain = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      do {
+        this.runAgain = false;
+        await this.evaluateOnce();
+      } while (this.runAgain);
+    })()
+      .catch(err => logEvent('autoscaler', 'error', 'evaluation failed', err))
+      .finally(() => { this.running = null; });
+    return this.running;
+  }
+
+  private async evaluateOnce(): Promise<void> {
+    // Only on the timer: the per-pass limit on terminations assumes passes are that far apart.
+    const scaleDown = this.scaleDownDue;
+    this.scaleDownDue = false;
+    if (!this.cluster) {
+      if (scaleDown) await this.scaleDownGlobal();
+      await this.scaleUpGlobal();
+      return;
+    }
+    const fleet = await this.cluster.fleet();
+    this.view = fleet;
+    if (scaleDown) await this.scaleDownGlobal(fleet.idleWorkerIds());
+    if (!this.cluster.isLeader) return;
+    await this.loadLaunches(this.cluster);
     await this.scaleUpGlobal();
+  }
+
+  /** Booting hosts are shared through Redis, so a new leader doesn't launch them a second time. */
+  private async loadLaunches(cluster: ClusterCoordinator): Promise<void> {
+    const saved = JSON.parse(await cluster.redis.loadLaunches() ?? '{}') as Record<string, Array<{ at: number; instanceId?: string }>>;
+    this.pendingLaunches.clear();
+    for (const [fleet, launches] of Object.entries(saved)) this.pendingLaunches.set(fleet, launches);
   }
 
   /** Run a scale-up/down pass immediately instead of waiting for the next timer tick —
@@ -170,7 +250,7 @@ export class Autoscaler {
    * (Karpenter-style expiration). Ordered by most-idle-capacity-first (consolidation), and
    * capped per cycle by a disruption budget so a mass-idle event can't wipe out the fleet at once.
    */
-  private async scaleDownGlobal(): Promise<void> {
+  private async scaleDownGlobal(clusterIdle?: string[]): Promise<void> {
     const idleMs = Math.min(...this.fleets.map(f => (f.scaleDownAfterIdleSec ?? 300))) * 1_000;
     const minIdle = Math.max(0, ...this.fleets.map(f =>
       Math.max(f.minIdleWorkers ?? 0, Math.ceil(this.targetHeadroom(f) / f.slotsPerWorker))));
@@ -198,8 +278,12 @@ export class Autoscaler {
       return rb - ra;
     });
 
-    if (ranked.length <= minIdle) return;
-    let toTerminate = ranked.slice(0, ranked.length - minIdle);
+    // In a cluster every replica keeps the same minIdle workers, whichever of them it owns.
+    const keep = clusterIdle && new Set(clusterIdle.slice(0, minIdle));
+    let toTerminate = keep
+      ? ranked.filter(w => !keep.has(w.workerId))
+      : ranked.slice(0, Math.max(0, ranked.length - minIdle));
+    if (toTerminate.length === 0) return;
 
     // Disruption budget — cap how much of the fleet can be torn down in one cycle.
     const fleetSize = Math.max(this.pool.connectedCount, 1);
@@ -212,10 +296,16 @@ export class Autoscaler {
     }
 
     const ids = toTerminate.map(w => w.ec2InstanceId);
+    // Stop dispatching to these hosts first, or a job could land on one while it shuts down.
+    const cordoned = toTerminate.filter(w => !this.pool.isCordoned(w.workerId));
+    for (const w of cordoned) this.pool.cordon(w.workerId);
     try {
       await this.ec2.send(new TerminateInstancesCommand({ InstanceIds: ids }));
       logEvent('autoscaler', 'info', `terminated ${ids.join(', ')} (idle timeout or max age reached)`);
+      // Other replicas must stop counting these hosts as free capacity.
+      for (const w of toTerminate) await this.cluster?.evict(w.workerId);
     } catch (err) {
+      for (const w of cordoned) this.pool.uncordon(w.workerId);
       logEvent('autoscaler', 'error', 'terminate failed', err);
     }
   }
@@ -230,16 +320,17 @@ export class Autoscaler {
    * look like 32 free vCPU but cannot run a 32 vCPU job) and ignore memory and architecture.
    */
   private async scaleUpGlobal(): Promise<void> {
-    const pendingJobs = [...this.queue.jobs()].filter(j => {
-      const labels = j.labels.map(l => l.toLowerCase());
-      return !labels.some(l => l === 'completed' || l === 'failed');
-    });
-    const policy = this.pool.packingPolicy;
+    const pendingJobs: Job[] = [];
+    for (const job of this.queue.jobs()) {
+      if (pendingJobs.length >= this.maxScaleUpJobs) break;
+      pendingJobs.push(job);
+    }
+    const policy = this.view.packingPolicy;
     const demands: PlaceableDemand[] = pendingJobs
-      .map(j => ({ ...vmSizeFromLabels(j.labels), capLabels: j.labels.filter(l => !isSchedulerLabel(l)) }))
+      .map(j => ({ ...vmSizeFromLabels(j.labels), capLabels: this.view.requiredLabels(j.labels) }))
       .sort((a, b) => dominantSize(b) - dominantSize(a));
 
-    const hosts = this.pool.placementHosts();
+    const hosts = this.view.placementHosts();
     for (const fleet of this.fleets) {
       for (let i = this.activePendingCount(fleet.name); i > 0; i--) hosts.push(this.emptyHost(fleet));
     }
@@ -277,7 +368,7 @@ export class Autoscaler {
       const warm = this.targetHeadroom(fleet);
       if (warm > 0) {
         const hostable = demands.filter(d => this.fleetCanHost(fleet, d)).length;
-        const free = this.pool.fleetFreeSlots(fleet.name)
+        const free = this.view.fleetFreeSlots(fleet.name)
           + (this.activePendingCount(fleet.name) + (opened.get(fleet.name) ?? 0)) * fleet.slotsPerWorker;
         const deficit = warm - Math.max(0, free - hostable);
         const extra = Math.min(Math.ceil(deficit / fleet.slotsPerWorker), Math.max(0, this.remainingBudget(fleet) - (opened.get(fleet.name) ?? 0)));
@@ -293,7 +384,7 @@ export class Autoscaler {
     const cap = fleet.warmFreeSlots ?? 0;
     if (cap <= 0) return 0;
     const arrived = this.queue.recentArrivals(ARRIVAL_WINDOW_MS)
-      .filter(labels => this.fleetCanHost(fleet, { ...vmSizeFromLabels(labels), capLabels: labels.filter(l => !isSchedulerLabel(l)) }))
+      .filter(labels => this.fleetCanHost(fleet, { ...vmSizeFromLabels(labels), capLabels: this.view.requiredLabels(labels) }))
       .length;
     const expected = arrived / (ARRIVAL_WINDOW_MS / 1_000) * BOOT_LEAD_SEC;
     // Hosts bill for every running hour whatever their load, so only keep a spare host when
@@ -311,7 +402,8 @@ export class Autoscaler {
       freeMemoryMiB: memoryMiB,
       totalVcpus: vcpus,
       totalMemoryMiB: memoryMiB,
-      capabilities: fleet.capabilities ?? (fleet.arch ? ['*', `!${fleet.arch === 'arm64' ? 'x86_64' : 'arm64'}`] : ['*']),
+      capabilities: fleet.capabilities?.map(normalizeLabel)
+        ?? ['*', '!windows', '!macos', ...(fleet.arch ? [`!${fleet.arch === 'arm64' ? 'x86_64' : 'arm64'}`] : [])],
       activeJobs: 0,
     };
   }
@@ -339,7 +431,7 @@ export class Autoscaler {
   private activePendingCount(fleetName: string): number {
     const now = Date.now();
     const active = (this.pendingLaunches.get(fleetName) ?? []).filter(l =>
-      now - l.at < this.LAUNCH_TTL_MS && !(l.instanceId && this.pool.findWorkerByEc2InstanceId(l.instanceId)));
+      now - l.at < this.LAUNCH_TTL_MS && !(l.instanceId && this.view.findWorkerByEc2InstanceId(l.instanceId)));
     this.pendingLaunches.set(fleetName, active);
     return active.length;
   }
@@ -349,7 +441,7 @@ export class Autoscaler {
     const learned = this.learnedCeiling.get(fleet.name);
     if (learned && learned.until <= Date.now()) this.learnedCeiling.delete(fleet.name);
     const ceiling = fleet.maxWorkers ?? this.learnedCeiling.get(fleet.name)?.limit ?? Infinity;
-    return Math.max(0, ceiling - this.pool.fleetWorkerCount(fleet.name) - this.activePendingCount(fleet.name));
+    return Math.max(0, ceiling - this.view.fleetWorkerCount(fleet.name) - this.activePendingCount(fleet.name));
   }
 
   private async launchWorkers(count: number, fleet: TierFleet): Promise<void> {
@@ -359,14 +451,19 @@ export class Autoscaler {
     }
 
     const cursor = this.subnetCursors.get(fleet.name) ?? 0;
+    const perSubnet = new Map<string, number>();
     for (let i = 0; i < count; i++) {
-      await this.launchOne(fleet, fleet.subnetIds[(cursor + i) % fleet.subnetIds.length]);
+      const subnet = fleet.subnetIds[(cursor + i) % fleet.subnetIds.length];
+      perSubnet.set(subnet, (perSubnet.get(subnet) ?? 0) + 1);
     }
+    for (const [subnet, n] of perSubnet) await this.launchInSubnet(fleet, subnet, n);
     this.subnetCursors.set(fleet.name, cursor + count);
+    await this.cluster?.redis.saveLaunches(JSON.stringify(Object.fromEntries(this.pendingLaunches)));
   }
 
-  /** Tries each instance type on the preferred market, then falls back to on-demand for spot fleets. */
-  private async launchOne(fleet: TierFleet, subnetId: string): Promise<boolean> {
+  /** Launches hosts in one subnet. Tries each instance type on the preferred market, then falls back to on-demand for spot fleets. */
+  private async launchInSubnet(fleet: TierFleet, subnetId: string, count: number): Promise<void> {
+    let left = count;
     const types: Array<string | undefined> = fleet.instanceTypes?.length ? fleet.instanceTypes : [fleet.instanceType];
     const markets: Array<'spot' | 'on-demand'> = fleet.capacityType === 'spot' ? ['spot', 'on-demand'] : [fleet.capacityType ?? 'on-demand'];
     this.quotaHit = false;
@@ -377,41 +474,47 @@ export class Autoscaler {
       }
       for (const type of types) {
         if ((this.capacityCooldown.get(`${type}|${subnetId}|${market}`) ?? 0) > Date.now()) continue;
-        if (await this.tryLaunch(fleet, subnetId, market, type)) return true;
+        // EC2 may grant part of a request; ask again for the rest until this type has no more.
+        for (;;) {
+          const launched = await this.tryLaunch(fleet, subnetId, market, Math.min(left, LAUNCH_BATCH), type);
+          left -= launched;
+          if (left <= 0) return;
+          if (launched === 0) break;
+        }
       }
     }
     if (this.quotaHit && fleet.maxWorkers === undefined) {
-      const limit = this.pool.fleetWorkerCount(fleet.name) + this.activePendingCount(fleet.name);
+      const limit = this.view.fleetWorkerCount(fleet.name) + this.activePendingCount(fleet.name);
       this.learnedCeiling.set(fleet.name, { limit, until: Date.now() + QUOTA_RETRY_MS });
       logEvent('autoscaler', 'warn', `fleet "${fleet.name}": account quota reached at ${limit} workers; using that as the ceiling for 30 min. Request a quota increase to scale further.`);
     }
-    return false;
   }
 
   private async tryLaunch(
     fleet: TierFleet,
     subnetId: string,
     capacityType: 'spot' | 'on-demand',
+    count: number,
     instanceType?: string,
-  ): Promise<boolean> {
+  ): Promise<number> {
     try {
       const res = await this.ec2.send(new RunInstancesCommand({
         LaunchTemplate: { LaunchTemplateId: fleet.launchTemplateId, Version: '$Latest' },
         SubnetId: subnetId,
         MinCount: 1,
-        MaxCount: 1,
+        MaxCount: count,
         ...(fleet.gpuAmiId ? { ImageId: fleet.gpuAmiId } : {}),
         ...(instanceType ? { InstanceType: instanceType as _InstanceType } : {}),
         ...(capacityType === 'spot'
           ? { InstanceMarketOptions: { MarketType: 'spot' } as InstanceMarketOptionsRequest }
           : {}),
       }));
-      const id = res.Instances?.[0]?.InstanceId ?? 'unknown';
+      const launched = (res.Instances ?? [{}]).map(i => i.InstanceId);
       const launches = this.pendingLaunches.get(fleet.name) ?? [];
-      launches.push({ at: Date.now(), instanceId: id === 'unknown' ? undefined : id });
+      for (const instanceId of launched) launches.push({ at: Date.now(), instanceId });
       this.pendingLaunches.set(fleet.name, launches);
-      logEvent('autoscaler', 'info', `fleet "${fleet.name}": launched ${id} (${instanceType ?? 'template type'}, subnet ${subnetId}, ${capacityType})`);
-      return true;
+      logEvent('autoscaler', 'info', `fleet "${fleet.name}": launched ${launched.map(id => id ?? 'unknown').join(', ')} (${instanceType ?? 'template type'}, subnet ${subnetId}, ${capacityType})`);
+      return launched.length;
     } catch (err) {
       const text = err instanceof Error ? `${err.name} ${err.message}` : String(err);
       if (CAPACITY_ERROR.test(text)) {
@@ -420,7 +523,7 @@ export class Autoscaler {
       }
       recordWorkerLaunchFailure(/throttl|requestlimitexceeded/i.test(text) ? 'throttled' : 'error', fleet.name);
       logEvent('autoscaler', 'error', `fleet "${fleet.name}": launch failed (${capacityType})`, err);
-      return false;
+      return 0;
     }
   }
 }

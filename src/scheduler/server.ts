@@ -6,7 +6,8 @@ import type { JobQueue } from './queue.js';
 import { selectTier } from './router.js';
 import { JobStatus } from '../types/index.js';
 import type { Job } from '../types/index.js';
-import type { JobMetaCache } from './job-meta-cache.js';
+import type { CachedJobMeta, JobMetaCache } from './job-meta-cache.js';
+import type { ClusterCoordinator } from './cluster.js';
 import type { IJobHistoryBackend } from '../backends/types.js';
 import { recordJobOutcome, addJobSpanEvent, endJobSpan } from '../telemetry/index.js';
 import { unmarkProvisioned } from '../github/probe.js';
@@ -29,6 +30,7 @@ const RegistrationSchema = z.object({
   totalVcpus: z.number().int().min(1).max(4_096),
   totalMemoryMiB: z.number().int().min(1).max(MAX_RESOURCE),
   capabilities: z.array(z.string().max(128)).max(64),
+  jitRunners: z.boolean().optional(),
 });
 
 const HeartbeatSchema = z.object({
@@ -36,6 +38,7 @@ const HeartbeatSchema = z.object({
   usedSlots: count(4_096),
   freeVcpus: clamped(4_096),
   freeMemoryMiB: clamped(MAX_RESOURCE),
+  jobIds: z.array(z.string().max(128)).max(4_096).optional(),
 });
 
 const JobUpdateSchema = z.object({
@@ -43,6 +46,18 @@ const JobUpdateSchema = z.object({
   workerId: workerIdSchema,
   error: z.string().max(4_000).optional(),
 });
+
+/** Returns a check for the worker bearer token. Always false when no token is configured. */
+export function workerTokenCheck(token: string): (req: FastifyRequest) => boolean {
+  if (!token) return () => false;
+  // Compare fixed-length digests so neither length nor content leaks through timing.
+  const digest = (s: string) => crypto.createHash('sha256').update(s).digest();
+  const expected = digest(token);
+  return req => {
+    const auth = req.headers['authorization'] ?? '';
+    return auth.startsWith('Bearer ') && crypto.timingSafeEqual(expected, digest(auth.slice(7)));
+  };
+}
 
 /**
  * Returns a preHandler that enforces Bearer token auth on worker/job routes.
@@ -56,13 +71,9 @@ function makeWorkerAuth(token: string): ((req: FastifyRequest, reply: FastifyRep
       await reply.status(401).send({ error: 'unauthorized' });
     };
   }
-  // Compare fixed-length digests so neither length nor content leaks through timing.
-  const digest = (s: string) => crypto.createHash('sha256').update(s).digest();
-  const expected = digest(token);
+  const authorized = workerTokenCheck(token);
   return async (req: FastifyRequest, reply: FastifyReply): Promise<void> => {
-    const auth = req.headers['authorization'] ?? '';
-    const provided = auth.startsWith('Bearer ') ? auth.slice(7) : '';
-    if (!crypto.timingSafeEqual(expected, digest(provided))) {
+    if (!authorized(req)) {
       req.log.warn({ ip: req.ip }, 'worker auth rejected');
       await reply.status(401).send({ error: 'unauthorized' });
     }
@@ -74,8 +85,9 @@ export function registerSchedulerRoutes(
   pool: WorkerPool,
   queue: JobQueue,
   workerToken = '',
-  opts: { cache?: JobMetaCache; history?: IJobHistoryBackend; isDraining?: () => boolean } = {},
+  opts: { cache?: JobMetaCache; history?: IJobHistoryBackend; isDraining?: () => boolean; cluster?: ClusterCoordinator } = {},
 ): void {
+  const { cluster } = opts;
   const workerAuth = makeWorkerAuth(workerToken);
   const preHandler = workerAuth ? [workerAuth] : [];
 
@@ -84,7 +96,8 @@ export function registerSchedulerRoutes(
     if (!parsed.success) {
       return reply.status(400).send({ error: 'invalid registration', issues: parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`) });
     }
-    pool.register(parsed.data);
+    if (cluster) await cluster.register(parsed.data);
+    else pool.register(parsed.data);
     return reply.status(200).send();
   });
 
@@ -96,24 +109,40 @@ export function registerSchedulerRoutes(
       if (!parsed.success || !workerIdSchema.safeParse(req.params.id).success) {
         return reply.status(400).send({ error: 'invalid heartbeat' });
       }
-      pool.heartbeat({ ...parsed.data, workerId: req.params.id });
+      const hb = { ...parsed.data, workerId: req.params.id };
+      if (cluster) {
+        await cluster.heartbeat(hb);
+        return reply.status(200).send();
+      }
+      for (const job of pool.heartbeat(hb)) {
+        req.log.warn({ jobId: job.id, workerId: hb.workerId }, 'job is not running on its worker, releasing it');
+        pool.releaseJob(hb.workerId, job.id);
+        opts.cache?.delete(job.id);
+        if (!job.started) queue.requeue(job); // it never arrived
+        // The reconciler provisions a new runner if GitHub still shows the job as queued.
+        else if (job.githubJobId !== undefined) unmarkProvisioned(job.githubJobId);
+      }
       return reply.status(200).send();
     },
   );
 
   // SSE stream: the scheduler pushes job assignments to workers over a persistent connection
-  app.get<{ Params: { id: string } }>('/v1/workers/:id/stream', { preHandler }, (req, reply) => {
+  app.get<{ Params: { id: string } }>('/v1/workers/:id/stream', { preHandler }, async (req, reply) => {
     const workerId = req.params.id;
     if (!workerIdSchema.safeParse(workerId).success) {
-      reply.status(400).send({ error: 'invalid worker id' });
-      return;
+      return reply.status(400).send({ error: 'invalid worker id' });
     }
-    if (!pool.hasWorker(workerId)) {
-      reply.status(404).send({ error: 'worker not registered' });
-      return;
+    // A draining replica hands its workers over; send them to another one.
+    if (cluster && opts.isDraining?.()) return reply.status(503).send({ error: 'scheduler draining' });
+    if (!cluster && !pool.hasWorker(workerId)) {
+      return reply.status(404).send({ error: 'worker not registered' });
     }
 
     const res = reply.raw;
+    if (cluster && !await cluster.takeOwnership(workerId)) {
+      return reply.status(404).send({ error: 'worker not registered' });
+    }
+    reply.hijack();
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -124,14 +153,14 @@ export function registerSchedulerRoutes(
     req.log.info({ workerId }, 'worker stream connected');
 
     const ping = setInterval(() => {
-      if (res.writableEnded) { clearInterval(ping); return; }
+      if (res.writableEnded || res.destroyed) { clearInterval(ping); return; }
       res.write(': ping\n\n');
     }, 15_000);
 
     return new Promise<void>(resolve => {
       req.raw.on('close', () => {
         clearInterval(ping);
-        pool.clearStream(workerId);
+        pool.clearStream(workerId, res);
         req.log.info({ workerId }, 'worker stream disconnected');
         resolve();
       });
@@ -148,7 +177,17 @@ export function registerSchedulerRoutes(
       }
       const jobId = req.params.id;
       const { status, workerId, error } = parsed.data;
-      const meta = opts.cache?.get(jobId);
+      const isTerminal = (status as string) === 'completed' || (status as string) === 'failed';
+      let meta: Omit<CachedJobMeta, 'cachedAt'> | undefined = opts.cache?.get(jobId);
+      if (cluster) {
+        // The job may have been dispatched by another replica, so its details come from Redis.
+        if (isTerminal) meta = await cluster.finishJob(jobId, workerId) ?? meta;
+        else {
+          meta ??= await cluster.redis.get(jobId) ?? undefined;
+          await cluster.redis.markStarted(jobId, workerId);
+          await cluster.redis.publish({ op: 'running', jobId });
+        }
+      } else if (!isTerminal) pool.markStarted(workerId, jobId);
 
       req.log.info({ jobId, status, workerId, owner: meta?.owner, repo: meta?.repo, tier: meta?.tier, error }, 'job status update');
       opts.cache?.touchStatus(jobId);
@@ -169,7 +208,6 @@ export function registerSchedulerRoutes(
         }).catch(err => req.log.error({ err, jobId }, 'history record error'));
       }
 
-      const isTerminal = (status as string) === 'completed' || (status as string) === 'failed';
       if (isTerminal) {
         endJobSpan(jobId, (status as string) === 'failed' ? 'error' : 'ok', error);
         opts.cache?.delete(jobId);
@@ -192,6 +230,7 @@ export function registerSchedulerRoutes(
   app.post<{ Params: { id: string } }>('/v1/workers/:id/evict', { preHandler }, async (req, reply) => {
     const workerId = req.params.id;
     if (!workerIdSchema.safeParse(workerId).success) return reply.status(400).send({ error: 'invalid worker id' });
+    if (cluster) return reply.status(200).send({ requeued: await cluster.evict(workerId) });
     const jobs = pool.drainWorkerJobs(workerId);
     for (const job of jobs) {
       req.log.warn({ jobId: job.id, workerId }, 'evicting job to queue (spot termination)');
@@ -230,7 +269,7 @@ export function registerSchedulerRoutes(
         queuedAt: new Date(),
         runnerToken,
       };
-      queue.enqueue(job);
+      await queue.enqueue(job);
       req.log.info({ jobId: job.id, owner, repo, labels }, 'job injected (dev)');
       return reply.status(202).send({ jobId: job.id });
     });

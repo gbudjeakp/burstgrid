@@ -59,12 +59,6 @@ export function hasAll(have: string[], want: string[]): boolean {
   return want.every(l => set.has(l));
 }
 
-// Labels consumed by the scheduler itself — not forwarded to capability matching
-export function isSchedulerLabel(l: string): boolean {
-  const lo = l.toLowerCase();
-  return lo.startsWith('burstgrid:size=') || lo.startsWith('burstgrid:image=') || lo === 'self-hosted';
-}
-
 /**
  * Picks the best host for a demand. Hosts that stay at or below maxPackUtilization are preferred;
  * a host over the cap is returned only when nothing under it fits.

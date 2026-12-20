@@ -186,6 +186,7 @@ describe('FirecrackerVM — MMDS secret delivery (default)', () => {
       repoUrl: 'https://github.com/acme/repo',
       cacheServerUrl: 'http://127.0.0.1:4321/',
       workerToken: 'worker-secret',
+      jitConfig: 'jit',
     });
     await (vm as unknown as { configure(): Promise<void> }).configure();
 
@@ -198,6 +199,7 @@ describe('FirecrackerVM — MMDS secret delivery (default)', () => {
 
     const meta = (api.requests.find(r => r.path === '/mmds' && r.method === 'PUT')!.body as { latest: { 'meta-data': Record<string, string> } }).latest['meta-data'];
     expect(meta['runner-token']).toBe('tok');
+    expect(meta['runner-jit-config']).toBe('jit');
     expect(meta['runner-labels']).toBe('linux');
     expect(meta['runner-repo-url']).toBe('https://github.com/acme/repo');
     expect(meta['actions-runtime-token']).not.toBe('worker-secret');
@@ -232,21 +234,23 @@ describe('FirecrackerVM — MMDS mode', () => {
     expect(bootArgs).not.toContain('RUNNER_TOKEN=');
     expect(bootArgs).toContain('MMDS_MODE=1');
 
-    const mmdsConfig = api.requests.find(r => r.path === '/mmds/config');
-    expect(mmdsConfig).toBeDefined();
+    // Firecracker rejects an empty interface list, and names of interfaces that don't exist yet
+    const paths = api.requests.map(r => r.path);
+    expect(api.requests.find(r => r.path === '/mmds/config')!.body).toMatchObject({ network_interfaces: ['eth0'] });
+    expect(paths.indexOf('/mmds/config')).toBeGreaterThan(paths.indexOf('/network-interfaces/eth0'));
 
     const mmdsPut = api.requests.find(r => r.path === '/mmds' && r.method === 'PUT');
     expect(mmdsPut).toBeDefined();
     expect((mmdsPut!.body as { latest: { 'meta-data': { 'runner-token': string } } }).latest['meta-data']['runner-token']).toBe('');
   });
 
-  it('injectMmdsToken() sends PATCH /mmds with token and labels', async () => {
+  it('injectMmdsToken() sends PUT /mmds with token and labels', async () => {
     const vm = new FirecrackerVM({ ...BASE_CFG, vmId: VM_ID, mmdsMode: true });
     await vm.injectMmdsToken('secret-token', 'linux,x64');
 
-    const patch = api.requests.find(r => r.path === '/mmds' && r.method === 'PATCH');
-    expect(patch).toBeDefined();
-    const meta = (patch!.body as { latest: { 'meta-data': { 'runner-token': string; 'runner-labels': string } } }).latest['meta-data'];
+    const put = api.requests.find(r => r.path === '/mmds' && r.method === 'PUT');
+    expect(put).toBeDefined();
+    const meta = (put!.body as { latest: { 'meta-data': { 'runner-token': string; 'runner-labels': string } } }).latest['meta-data'];
     expect(meta['runner-token']).toBe('secret-token');
     expect(meta['runner-labels']).toBe('linux,x64');
   });
@@ -267,6 +271,15 @@ describe('FirecrackerVM — snapshot API', () => {
     api.stop();
     await fs.rm(sockDir, { recursive: true, force: true });
     vi.clearAllMocks();
+  });
+
+  it('pauses before snapshotting and resumes through /vm', async () => {
+    const vm = new FirecrackerVM({ ...BASE_CFG, vmId: VM_ID });
+    await vm.createSnapshot({ snapshotPath: path.join(sockDir, 'vm.snap'), memFilePath: path.join(sockDir, 'vm.mem') });
+    await vm.resume();
+    expect(api.requests.map(r => [r.method, r.path, (r.body as { state?: string }).state])).toEqual([
+      ['PATCH', '/vm', 'Paused'], ['PUT', '/snapshot/create', undefined], ['PATCH', '/vm', 'Resumed'],
+    ]);
   });
 
   it('createSnapshot() sends PUT /snapshot/create with Full type', async () => {
@@ -405,5 +418,39 @@ describe('FirecrackerVM — per-VM resource sampling', () => {
     await vm.shutdown();
     expect(clearIntervalSpy).toHaveBeenCalledWith((vm as unknown as { resourceSampleTimer: unknown }).resourceSampleTimer);
     clearIntervalSpy.mockRestore();
+  });
+});
+
+describe('runner idle timeout', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function watched(runnerIdleTimeoutMs?: number) {
+    const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill: vi.fn() });
+    const vm = new FirecrackerVM({ ...BASE_CFG, vmId: 'vm-idle', runnerIdleTimeoutMs });
+    Object.assign(vm, { proc });
+    (vm as unknown as { attachConsoleCapture(p: unknown): void }).attachConsoleCapture(proc);
+    return { proc, print: (line: string) => proc.stdout.emit('data', Buffer.from(`${line}\n`)) };
+  }
+
+  it('stops a VM whose runner never gets a job', () => {
+    const { proc, print } = watched(60_000);
+    print('2026-01-01 00:00:00Z: Listening for Jobs');
+    vi.advanceTimersByTime(59_000);
+    expect(proc.kill).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1_000);
+    expect(proc.kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('never stops a VM that got a job, was never seen waiting, or has no timeout', () => {
+    const busy = watched(60_000);
+    busy.print('Listening for Jobs');
+    busy.print('2026-01-01 00:00:05Z: Running job: build');
+    busy.print('Listening for Jobs');
+    const silent = watched(60_000);
+    const off = watched(0);
+    off.print('Listening for Jobs');
+    vi.advanceTimersByTime(10 * 60 * 60_000);
+    for (const { proc } of [busy, silent, off]) expect(proc.kill).not.toHaveBeenCalled();
   });
 });

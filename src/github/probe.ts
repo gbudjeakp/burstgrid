@@ -3,12 +3,23 @@ import { selectTier } from '../scheduler/router.js';
 import type { JobQueue } from '../scheduler/queue.js';
 import type { AppClient } from './runner.js';
 import type { Job } from '../types/index.js';
+import type { RedisQueueBackend } from '../backends/redis.js';
 import { openJobSpan, logEvent } from '../telemetry/index.js';
 
 // Tracks GitHub job IDs we've already provisioned a runner for. Prevents double-provisioning
 // when the same job arrives via both a webhook event and the reconciler.
 const provisionedIds = new Map<number, number>(); // githubJobId -> expiresAt ms
 const PROVISION_TTL_MS = 30 * 60 * 1000;
+/** Expired entries are swept at most this often; sweeping on every call is slow at high job rates. */
+const SWEEP_MS = 60_000;
+let lastSweep = 0;
+
+// With several scheduler replicas, marks are also kept in Redis. They are set when the job is queued
+// (see RedisQueueBackend.enqueue); the local ones here just avoid pointless attempts.
+let shared: RedisQueueBackend | undefined;
+export function attachSharedProvisioning(backend: RedisQueueBackend | undefined): void {
+  shared = backend;
+}
 
 // Per-run lock: collapse concurrent probes for the same run into one GitHub API call.
 const reconciling = new Set<number>();
@@ -17,16 +28,18 @@ const pendingProbe = new Set<number>();
 
 export function markProvisioned(id: number): boolean {
   const now = Date.now();
-  for (const [k, exp] of provisionedIds) {
-    if (now > exp) provisionedIds.delete(k);
+  if (now - lastSweep > SWEEP_MS || now < lastSweep) {
+    lastSweep = now;
+    for (const [k, exp] of provisionedIds) if (now > exp) provisionedIds.delete(k);
   }
-  if (provisionedIds.has(id)) return false;
+  if ((provisionedIds.get(id) ?? 0) >= now) return false;
   provisionedIds.set(id, now + PROVISION_TTL_MS);
   return true;
 }
 
 export function unmarkProvisioned(id: number): void {
   provisionedIds.delete(id);
+  void shared?.releaseProvision(id).catch(err => logEvent('probe', 'warn', `could not release job ${id}:`, err));
 }
 
 export interface ProbeOpts {
@@ -62,16 +75,10 @@ export async function probeRun(opts: ProbeOpts): Promise<void> {
     let provisioned = 0;
 
     for (const sibling of queued) {
-      if (!markProvisioned(sibling.id)) continue;
       if (isDraining() || queue.depth >= maxQueueDepth) break;
-
-      let runnerToken: string;
-      try {
-        runnerToken = await client.createRunnerToken(owner, repo);
-      } catch {
-        provisionedIds.delete(sibling.id);
-        continue;
-      }
+      // A job can wait longer than a provisioning mark lasts, so check the queue as well.
+      if (!queue.accepts(sibling.labels) || queue.hasGithubJob(sibling.id)) continue;
+      if (!markProvisioned(sibling.id)) continue;
 
       const job: Job = {
         id: crypto.randomUUID(),
@@ -81,11 +88,18 @@ export async function probeRun(opts: ProbeOpts): Promise<void> {
         labels: sibling.labels,
         tier: selectTier(sibling.labels),
         queuedAt: new Date(),
-        runnerToken,
-        runnerUrl: client.runnerUrl(owner, repo),
+        runnerToken: '',
         githubJobId: sibling.id,
       };
-      queue.enqueue(job);
+      try {
+        const { token, expiresAt, runnerUrl } = await client.createRunnerToken(owner, repo);
+        Object.assign(job, { runnerToken: token, tokenExpiresAt: expiresAt, runnerUrl });
+        if (!await queue.enqueue(job)) continue;
+      } catch (err) {
+        unmarkProvisioned(sibling.id);
+        logEvent('probe', 'warn', `run=${runId} ${owner}/${repo}: could not provision job ${sibling.id}:`, err);
+        continue;
+      }
       openJobSpan(job.id, job.owner, job.repo, job.tier);
       provisioned++;
     }
@@ -98,4 +112,24 @@ export async function probeRun(opts: ProbeOpts): Promise<void> {
     // If sibling webhook events arrived while we held the lock, run one more pass.
     if (pendingProbe.delete(runId)) void probeRun(opts);
   }
+}
+
+/** Webhooks for one run arrive in bursts; probe the run at once, then at most this often. */
+const PROBE_INTERVAL_MS = 15_000;
+const recentProbes = new Map<number, { timer?: NodeJS.Timeout }>();
+
+/** probeRun for webhook handlers: a burst of events for a run costs two probes, not one per event. */
+export function probeRunSoon(opts: ProbeOpts): void {
+  const recent = recentProbes.get(opts.runId);
+  if (recent) {
+    recent.timer ??= setTimeout(() => {
+      recentProbes.delete(opts.runId);
+      probeRunSoon(opts);
+    }, PROBE_INTERVAL_MS).unref();
+    return;
+  }
+  const entry: { timer?: NodeJS.Timeout } = {};
+  recentProbes.set(opts.runId, entry);
+  setTimeout(() => { if (!entry.timer) recentProbes.delete(opts.runId); }, PROBE_INTERVAL_MS).unref();
+  void probeRun(opts);
 }

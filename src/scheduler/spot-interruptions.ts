@@ -5,6 +5,7 @@ import {
 } from '@aws-sdk/client-sqs';
 import type { JobQueue } from './queue.js';
 import type { WorkerPool } from './worker-pool.js';
+import type { ClusterCoordinator } from './cluster.js';
 import type { Autoscaler } from '../fleet/autoscaler.js';
 import { logEvent, recordSpotSignal } from '../telemetry/index.js';
 
@@ -37,6 +38,8 @@ export class SpotInterruptionMonitor {
     private readonly queue: JobQueue,
     private readonly autoscaler?: Autoscaler,
     region = process.env.AWS_REGION ?? 'us-east-1',
+    /** Set with several scheduler replicas: the affected worker may be connected to another one. */
+    private readonly cluster?: ClusterCoordinator,
   ) {
     this.client = new SQSClient({ region });
   }
@@ -96,18 +99,31 @@ export class SpotInterruptionMonitor {
 
     if (detailType === 'EC2 Instance Rebalance Recommendation') {
       recordSpotSignal('rebalance');
-      const workerId = this.pool.findWorkerByEc2InstanceId(instanceId);
+      const workerId = this.cluster
+        ? await this.cluster.findWorkerByEc2InstanceId(instanceId)
+        : this.pool.findWorkerByEc2InstanceId(instanceId);
       if (!workerId) {
         logEvent('spot', 'warn', `rebalance recommendation for unknown worker instance ${instanceId}`);
         return;
       }
-      this.pool.cordon(workerId);
+      if (this.cluster) await this.cluster.cordon(workerId);
+      else this.pool.cordon(workerId);
       logEvent('spot', 'warn', `rebalance recommendation for ${instanceId} (${workerId}) — cordoned, requesting replacement capacity now`);
       await this.autoscaler?.triggerEvaluation();
       return;
     }
 
     recordSpotSignal('interruption');
+    if (this.cluster) {
+      const workerId = await this.cluster.findWorkerByEc2InstanceId(instanceId);
+      if (!workerId) {
+        logEvent('spot', 'warn', `spot interruption for unknown worker instance ${instanceId}`);
+        return;
+      }
+      const requeued = await this.cluster.evict(workerId);
+      logEvent('spot', 'warn', `interruption for ${instanceId} (${workerId}) at ${event.time ?? 'unknown'} — requeued ${requeued} job(s)`);
+      return;
+    }
     const evicted = this.pool.evictByEc2InstanceId(instanceId);
     if (!evicted) {
       logEvent('spot', 'warn', `spot interruption for unknown worker instance ${instanceId}`);

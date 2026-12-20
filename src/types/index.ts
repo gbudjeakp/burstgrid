@@ -23,6 +23,12 @@ export interface Job {
   tier: ExecutionTier;
   queuedAt: Date;
   runnerToken: string;
+  /** Unix ms when runnerToken stops working; the router swaps in a fresh token before dispatch. Unset = never refreshed. */
+  tokenExpiresAt?: number;
+  /** Unix ms of the latest dispatch to a worker. */
+  dispatchedAt?: number;
+  /** Its worker reported it running. Without this a missing job never arrived and is safe to send again. */
+  started?: boolean;
   /** URL for config.sh --url (org URL in org-scope mode). Defaults to the repo URL. */
   runnerUrl?: string;
   /** GitHub Actions job ID — set so we can unmarkProvisioned on runner failure. */
@@ -43,6 +49,8 @@ export interface WorkerRegistration {
   totalVcpus: number;
   /** Total host memory in MiB. */
   totalMemoryMiB: number;
+  /** True if VMs on this worker can start from a just-in-time runner config. */
+  jitRunners?: boolean;
   /** Labels this worker can serve (e.g. ['linux', 'x86_64', 'docker']) */
   capabilities: string[];
 }
@@ -53,6 +61,8 @@ export interface WorkerHeartbeat {
   usedSlots: number;
   freeVcpus: number;
   freeMemoryMiB: number;
+  /** Jobs running on the worker right now; lets the scheduler spot dispatches that never arrived. */
+  jobIds?: string[];
 }
 
 export interface JobAssignment {
@@ -67,6 +77,8 @@ export interface JobAssignment {
   tier: ExecutionTier;
   vcpus: number;
   memoryMiB: number;
+  /** Ready-made single-use runner config; when set the VM skips registration. runnerToken remains as the fallback. */
+  jitConfig?: string;
   /** Extra env vars from the GpuAmiProfile, forwarded to the runner process. */
   env?: Record<string, string>;
   /** Per-job Docker pull-through registry mirror; overrides worker-level registryMirror. */

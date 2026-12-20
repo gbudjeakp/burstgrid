@@ -131,11 +131,12 @@ export function writeConfig(result: InitResult, outPath: string): void {
 # Edit values as needed, then run \`burstgrid validate\` to check.
 
 scheduler:
-  maxQueueDepth: 500
+  maxQueueDepth: 20000
 
 autoscaler:
   enabled: true
   evaluationIntervalSec: 30
+  maxScaleUpJobs: 500       # queued jobs one pass plans for; limits runaway spend
 
   fleets:
     # Launch templates are auto-discovered from AWS by the name pattern burstgrid-<size>.

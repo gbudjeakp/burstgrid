@@ -1,9 +1,13 @@
 import type { ServerResponse } from 'node:http';
 import type { WorkerRegistration, WorkerHeartbeat, JobAssignment, Job } from '../types/index.js';
-import type { RedisWorkerRegistryBackend } from '../backends/redis.js';
+import { vmSizeFromLabels } from '../types/index.js';
+import type { WorkerSnapshot } from '../backends/types.js';
 import { logEvent } from '../telemetry/index.js';
-import { hasAll, isSchedulerLabel, pickHost, type Demand, type PackingPolicy, type SimHost } from './packing.js';
+import { normalizeLabel, requiredLabels, type LabelMatching } from './labels.js';
+import { hasAll, pickHost, type Demand, type PackingPolicy, type SimHost } from './packing.js';
 
+/** A dispatched job its worker never mentions for this long did not arrive. */
+const UNDELIVERED_AFTER_MS = 20_000;
 const STALE_TIMEOUT_MS = 120_000; // 4× heartbeat jitter budget — event loop saturation under heavy load delays timers
 
 interface WorkerState extends WorkerRegistration {
@@ -32,6 +36,18 @@ export interface WorkerPlacementPolicy {
   maxReservedFraction?: number;
   /** Reservation lifetime in ms. Default: 600_000. */
   reservationTtlMs?: number;
+  /** How custom `runs-on` labels are matched. Default: 'strict'; the scheduler binary defaults to 'any'. */
+  labelMatching?: LabelMatching;
+}
+
+/** What the autoscaler needs to know about the fleet: one pool's workers, or every replica's. */
+export interface FleetView {
+  readonly packingPolicy: PackingPolicy;
+  requiredLabels(labels: string[]): string[];
+  placementHosts(): SimHost[];
+  fleetWorkerCount(fleet: string): number;
+  fleetFreeSlots(fleet: string): number;
+  findWorkerByEc2InstanceId(ec2InstanceId: string): string | null;
 }
 
 interface Reservation {
@@ -39,7 +55,7 @@ interface Reservation {
   expiresAt: number;
 }
 
-export class WorkerPool {
+export class WorkerPool implements FleetView {
   private readonly workers = new Map<string, WorkerState>();
   private readonly inflightJobs = new Map<string, Map<string, Job>>();
   /** Active job count per 'owner/repo' — used for per-repo concurrency limits. */
@@ -47,11 +63,17 @@ export class WorkerPool {
   /** Hosts held back from new placements so a starving large job can eventually fit on them. */
   private readonly reservations = new Map<string, Reservation>();
   private readonly reapTimer: NodeJS.Timeout;
-  private redisWorkers?: RedisWorkerRegistryBackend;
+  /** Labels some worker or fleet advertises; jobs carrying one only run on hosts that have it. */
+  private readonly advertised = new Set<string>();
 
-  /** Attach a Redis backend to persist worker metadata (survives scheduler restarts). */
-  attachRedis(backend: RedisWorkerRegistryBackend): void {
-    this.redisWorkers = backend;
+  /** Reserves labels for the fleets that list them, even before any of their workers are up. */
+  reserveLabels(labels: string[]): void {
+    for (const l of labels) if (l !== '*' && !l.startsWith('!')) this.advertised.add(normalizeLabel(l));
+  }
+
+  /** The labels a host must advertise to run a job with these `runs-on` labels. */
+  requiredLabels(labels: string[]): string[] {
+    return requiredLabels(labels, this.placement.labelMatching ?? 'strict', this.advertised);
   }
 
   constructor(
@@ -67,45 +89,55 @@ export class WorkerPool {
 
   register(reg: WorkerRegistration): void {
     const existing = this.workers.get(reg.workerId);
-    const state: WorkerState = {
+    const capabilities = reg.capabilities.map(normalizeLabel);
+    this.reserveLabels(capabilities);
+    // A worker re-registers when its stream drops, while its jobs keep running.
+    const used = this.inflightUsage(reg.workerId);
+    this.workers.set(reg.workerId, {
       ...reg,
-      freeSlots:     reg.totalSlots,
-      freeVcpus:     reg.totalVcpus,
-      freeMemoryMiB: reg.totalMemoryMiB,
+      capabilities,
+      freeSlots:     Math.max(0, reg.totalSlots - used.slots),
+      freeVcpus:     Math.max(0, reg.totalVcpus - used.vcpus),
+      freeMemoryMiB: Math.max(0, reg.totalMemoryMiB - used.memoryMiB),
       lastSeen:      Date.now(),
       stream:        existing?.stream ?? null,
-      idleSince:     existing?.idleSince ?? Date.now(),
+      idleSince:     existing ? existing.idleSince : Date.now(),
       registeredAt:  existing?.registeredAt ?? Date.now(),
       cordoned:      existing?.cordoned ?? false,
-    };
-    this.workers.set(reg.workerId, state);
-    void this.redisWorkers?.upsert({
-      workerId:       state.workerId,
-      instanceId:     state.instanceId,
-      region:         state.region,
-      availabilityZone: state.availabilityZone,
-      totalSlots:     state.totalSlots,
-      totalVcpus:     state.totalVcpus,
-      totalMemoryMiB: state.totalMemoryMiB,
-      capabilities:   state.capabilities,
-      freeSlots:      state.freeSlots,
-      freeVcpus:      state.freeVcpus,
-      freeMemoryMiB:  state.freeMemoryMiB,
-      lastSeen:       state.lastSeen,
-    }).catch(err => logEvent('pool', 'error', 'Redis worker upsert error:', err));
+    });
+  }
+
+  /** Takes over a worker from another scheduler replica, along with the jobs it is already running. */
+  adopt(snapshot: WorkerSnapshot, jobs: Job[]): void {
+    for (const job of this.inflightJobs.get(snapshot.workerId)?.values() ?? []) this.releaseJob(snapshot.workerId, job.id);
+    for (const job of jobs) this.trackJob(snapshot.workerId, job);
+    this.register(snapshot);
+    const w = this.workers.get(snapshot.workerId)!;
+    w.registeredAt = snapshot.registeredAt;
+    w.cordoned = snapshot.cordoned;
+    w.idleSince = jobs.length > 0 ? null : Date.now();
   }
 
   unregister(workerId: string): void {
+    this.drainWorkerJobs(workerId);
     this.workers.delete(workerId);
-    this.inflightJobs.delete(workerId);
     this.reservations.delete(workerId);
-    void this.redisWorkers?.remove(workerId).catch(err =>
-      logEvent('pool', 'error', 'Redis worker remove error:', err),
-    );
+  }
+
+  private inflightUsage(workerId: string): { slots: number; vcpus: number; memoryMiB: number } {
+    const used = { slots: 0, vcpus: 0, memoryMiB: 0 };
+    for (const job of this.inflightJobs.get(workerId)?.values() ?? []) {
+      const d = vmSizeFromLabels(job.labels);
+      used.slots++;
+      used.vcpus += d.vcpus;
+      used.memoryMiB += d.memoryMiB;
+    }
+    return used;
   }
 
   /** Record that a job has been dispatched to a worker (for re-queue on worker loss). */
   trackJob(workerId: string, job: Job): void {
+    job.dispatchedAt ??= Date.now();
     if (!this.inflightJobs.has(workerId)) this.inflightJobs.set(workerId, new Map());
     this.inflightJobs.get(workerId)!.set(job.id, job);
     const key = `${job.owner}/${job.repo}`;
@@ -123,6 +155,8 @@ export class WorkerPool {
       else this.repoInflight.set(key, n);
     }
     const w = this.workers.get(workerId);
+    // Workers report a job's end only after tearing it down, so its capacity is free right now.
+    if (job) this.unhold(workerId, vmSizeFromLabels(job.labels));
     // Start idle timer when the last job on this worker finishes
     if (w && this.inflightJobs.get(workerId)?.size === 0 && w.idleSince === null) {
       w.idleSince = Date.now();
@@ -133,6 +167,7 @@ export class WorkerPool {
   drainWorkerJobs(workerId: string): Job[] {
     const jobs = [...(this.inflightJobs.get(workerId)?.values() ?? [])];
     for (const job of jobs) {
+      job.dispatchedAt = undefined;
       const key = `${job.owner}/${job.repo}`;
       const n = (this.repoInflight.get(key) ?? 1) - 1;
       if (n <= 0) this.repoInflight.delete(key);
@@ -174,6 +209,11 @@ export class WorkerPool {
     return true;
   }
 
+  uncordon(workerId: string): void {
+    const w = this.workers.get(workerId);
+    if (w) w.cordoned = false;
+  }
+
   isCordoned(workerId: string): boolean {
     return this.workers.get(workerId)?.cordoned ?? false;
   }
@@ -183,27 +223,43 @@ export class WorkerPool {
     return this.repoInflight.get(`${owner}/${repo}`) ?? 0;
   }
 
-  heartbeat(hb: WorkerHeartbeat): void {
+  /**
+   * Records a heartbeat. Returns tracked jobs the worker does not report running long after they were
+   * dispatched: the assignment or its final status was lost, so nothing will ever report on them.
+   */
+  heartbeat(hb: WorkerHeartbeat): Job[] {
     const w = this.workers.get(hb.workerId);
-    if (!w) return;
-    w.freeSlots     = hb.freeSlots;
-    w.freeVcpus     = hb.freeVcpus;
-    w.freeMemoryMiB = hb.freeMemoryMiB;
+    if (!w) return [];
+    // A heartbeat can predate the latest dispatch, so never report more room than our own count allows.
+    const used = this.inflightUsage(hb.workerId);
+    w.freeSlots     = Math.min(hb.freeSlots, Math.max(0, w.totalSlots - used.slots));
+    w.freeVcpus     = Math.min(hb.freeVcpus, Math.max(0, w.totalVcpus - used.vcpus));
+    w.freeMemoryMiB = Math.min(hb.freeMemoryMiB, Math.max(0, w.totalMemoryMiB - used.memoryMiB));
     w.lastSeen      = Date.now();
-    void this.redisWorkers?.upsert({
-      workerId:       w.workerId,
-      instanceId:     w.instanceId,
-      region:         w.region,
-      availabilityZone: w.availabilityZone,
-      totalSlots:     w.totalSlots,
-      totalVcpus:     w.totalVcpus,
-      totalMemoryMiB: w.totalMemoryMiB,
-      capabilities:   w.capabilities,
-      freeSlots:      w.freeSlots,
-      freeVcpus:      w.freeVcpus,
-      freeMemoryMiB:  w.freeMemoryMiB,
-      lastSeen:       w.lastSeen,
-    }).catch(err => logEvent('pool', 'error', 'Redis heartbeat sync error:', err));
+
+    if (!hb.jobIds) return []; // older worker agent
+    const running = new Set(hb.jobIds);
+    const cutoff = Date.now() - UNDELIVERED_AFTER_MS;
+    return [...(this.inflightJobs.get(hb.workerId)?.values() ?? [])]
+      .filter(j => !running.has(j.id) && (j.dispatchedAt ?? 0) < cutoff);
+  }
+
+  /** IDs of workers with a live stream to this scheduler. */
+  connectedWorkerIds(): string[] {
+    return [...this.workers.values()].filter(w => w.stream?.writable).map(w => w.workerId);
+  }
+
+  supportsJit(workerId: string): boolean {
+    return this.workers.get(workerId)?.jitRunners ?? false;
+  }
+
+  markStarted(workerId: string, jobId: string): void {
+    const job = this.inflightJobs.get(workerId)?.get(jobId);
+    if (job) job.started = true;
+  }
+
+  isRunning(workerId: string, jobId: string): boolean {
+    return this.inflightJobs.get(workerId)?.has(jobId) ?? false;
   }
 
   hasWorker(workerId: string): boolean {
@@ -215,21 +271,52 @@ export class WorkerPool {
     if (w) w.stream = stream;
   }
 
-  clearStream(workerId: string): void {
+  /** Pass the stream that closed, so a late close can't drop the connection that replaced it. */
+  clearStream(workerId: string, stream?: ServerResponse): void {
     const w = this.workers.get(workerId);
-    if (w) w.stream = null;
+    if (w && (!stream || w.stream === stream)) w.stream = null;
+  }
+
+  /** Ends every worker stream; workers reconnect to another scheduler replica. */
+  disconnectAll(): void {
+    for (const w of this.workers.values()) {
+      w.stream?.end();
+      w.stream = null;
+    }
   }
 
   /** Pushes a job assignment as an SSE data event to the worker's active stream. */
   assign(workerId: string, assignment: JobAssignment): boolean {
+    if (!this.hold(workerId, assignment)) return false;
+    return this.deliver(workerId, assignment);
+  }
+
+  /** Sets aside capacity for a job without sending it. Follow with deliver() or unhold(). */
+  hold(workerId: string, d: Demand): boolean {
     const w = this.workers.get(workerId);
     if (!w || w.freeSlots <= 0 || !w.stream?.writable) return false;
-    if (w.freeVcpus < assignment.vcpus || w.freeMemoryMiB < assignment.memoryMiB) return false;
+    if (w.freeVcpus < d.vcpus || w.freeMemoryMiB < d.memoryMiB) return false;
     w.freeSlots--;
-    w.freeVcpus -= assignment.vcpus;
-    w.freeMemoryMiB -= assignment.memoryMiB;
+    w.freeVcpus -= d.vcpus;
+    w.freeMemoryMiB -= d.memoryMiB;
     w.idleSince = null; // worker is no longer idle
-    w.stream.write(`data: ${JSON.stringify(assignment)}\n\n`);
+    return true;
+  }
+
+  unhold(workerId: string, d: Demand): void {
+    const w = this.workers.get(workerId);
+    if (!w) return;
+    w.freeSlots     = Math.min(w.totalSlots, w.freeSlots + 1);
+    w.freeVcpus     = Math.min(w.totalVcpus, w.freeVcpus + d.vcpus);
+    w.freeMemoryMiB = Math.min(w.totalMemoryMiB, w.freeMemoryMiB + d.memoryMiB);
+    if (!this.inflightJobs.get(workerId)?.size && w.freeSlots === w.totalSlots) w.idleSince ??= Date.now();
+  }
+
+  /** Sends a job whose capacity is already held. False if the worker's stream is gone. */
+  deliver(workerId: string, assignment: JobAssignment): boolean {
+    const stream = this.workers.get(workerId)?.stream;
+    if (!stream?.writable) return false;
+    stream.write(`data: ${JSON.stringify(assignment)}\n\n`);
     return true;
   }
 
@@ -240,9 +327,8 @@ export class WorkerPool {
    * zero and be reaped. A worker over the cap is used only if nothing under it fits.
    * Hosts reserved for a different job are skipped; pass jobId so a job can use its own reservation.
    */
-  bestWorker(requiredLabels: string[], vcpus: number, memoryMiB: number, jobId?: string): string | null {
-    // Strip size and self-hosted labels — size is checked via resource availability
-    const capLabels = requiredLabels.filter(l => !isSchedulerLabel(l));
+  bestWorker(labels: string[], vcpus: number, memoryMiB: number, jobId?: string): string | null {
+    const capLabels = this.requiredLabels(labels);
     const eligible: WorkerState[] = [];
     for (const [id, w] of this.workers) {
       if (!w.stream?.writable || w.cordoned || !this.workerCanAcceptMoreJobs(id)) continue;
@@ -258,7 +344,7 @@ export class WorkerPool {
    * instead of small jobs refilling every host first. Picks the capable host closest to fitting.
    * Returns the reserved worker ID, or null if the job isn't large enough or the budget is spent.
    */
-  reserveFor(jobId: string, requiredLabels: string[], d: Demand): string | null {
+  reserveFor(jobId: string, labels: string[], d: Demand): string | null {
     this.pruneReservations();
     for (const [workerId, r] of this.reservations) if (r.jobId === jobId) return workerId;
 
@@ -266,7 +352,7 @@ export class WorkerPool {
     if (this.reservations.size >= Math.max(1, Math.floor(this.connectedCount * maxFraction))) return null;
 
     const share = this.placement.largeJobShare ?? 0.25;
-    const capLabels = requiredLabels.filter(l => !isSchedulerLabel(l));
+    const capLabels = this.requiredLabels(labels);
     let bestId: string | null = null;
     let bestProgress = -1;
     for (const [id, w] of this.workers) {
@@ -280,6 +366,10 @@ export class WorkerPool {
     this.reservations.set(bestId, { jobId, expiresAt: Date.now() + (this.placement.reservationTtlMs ?? 600_000) });
     logEvent('pool', 'info', `reserved ${bestId} for starving job ${jobId} (${d.vcpus} vCPU / ${d.memoryMiB} MiB)`);
     return bestId;
+  }
+
+  reservedJobIds(): Set<string> {
+    return new Set([...this.reservations.values()].map(r => r.jobId));
   }
 
   releaseReservation(jobId: string): void {
@@ -376,7 +466,9 @@ export class WorkerPool {
   private workerCanAcceptMoreJobs(workerId: string): boolean {
     const max = this.placement.maxActiveJobsPerWorker;
     if (!max) return true;
-    return (this.inflightJobs.get(workerId)?.size ?? 0) < max;
+    const w = this.workers.get(workerId);
+    // Count held slots too: a dispatch pass holds capacity for several jobs before any is tracked.
+    return Math.max(this.inflightJobs.get(workerId)?.size ?? 0, w ? w.totalSlots - w.freeSlots : 0) < max;
   }
 
   /**
@@ -409,7 +501,7 @@ export class WorkerPool {
    * to run a job of this size. Used to detect misconfigured oversized jobs.
    */
   canAnyWorkerEverHandle(vcpus: number, memoryMiB: number, labels: string[]): boolean {
-    const capLabels = labels.filter(l => !isSchedulerLabel(l));
+    const capLabels = this.requiredLabels(labels);
     for (const w of this.workers.values()) {
       if (w.totalVcpus >= vcpus && w.totalMemoryMiB >= memoryMiB && hasAll(w.capabilities, capLabels)) {
         return true;

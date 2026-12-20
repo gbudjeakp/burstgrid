@@ -18,7 +18,7 @@ function buildApp(secret = SECRET) {
   const queue = new JobQueue();
   const mockClient = {
     runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
-    createRunnerToken: vi.fn().mockResolvedValue('runner-token-xyz'),
+    createRunnerToken: vi.fn().mockResolvedValue({ token: 'runner-token-xyz', expiresAt: Date.now() + 3_600_000, runnerUrl: 'https://github.com/org/repo' }),
     // Return empty list so fire-and-forget probeRun does nothing
     listJobsForRun: vi.fn().mockResolvedValue([]),
   } as unknown as AppClient;
@@ -251,7 +251,7 @@ describe('POST /webhook/github', () => {
     const queue = new JobQueue();
     const mockClient = {
       runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`,
-      createRunnerToken: vi.fn().mockResolvedValue('tok'),
+      createRunnerToken: vi.fn().mockResolvedValue({ token: 'tok', expiresAt: Date.now() + 3_600_000, runnerUrl: 'https://github.com/org/repo' }),
       listJobsForRun: vi.fn().mockResolvedValue([]),
     } as unknown as AppClient;
     const reconciler = { triggerNow: vi.fn() };
@@ -276,8 +276,8 @@ describe('POST /webhook/github', () => {
   it('routes to the per-org client when one is registered', async () => {
     const app = Fastify({ logger: false });
     const queue = new JobQueue();
-    const defaultClient = { runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`, createRunnerToken: vi.fn().mockResolvedValue('default-token'), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
-    const orgClient = { runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`, createRunnerToken: vi.fn().mockResolvedValue('org-token'), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
+    const defaultClient = { runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`, createRunnerToken: vi.fn().mockResolvedValue({ token: 'default-token', expiresAt: Date.now() + 3_600_000, runnerUrl: 'https://github.com/org/repo' }), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
+    const orgClient = { runnerUrl: (o: string, r: string) => `https://github.com/${o}/${r}`, createRunnerToken: vi.fn().mockResolvedValue({ token: 'org-token', expiresAt: Date.now() + 3_600_000, runnerUrl: 'https://github.com/org/repo' }), listJobsForRun: vi.fn().mockResolvedValue([]) } as unknown as AppClient;
     const registry = AppClientRegistry.fromDefault(defaultClient);
     registry.register('org', orgClient);
     app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (req, body, done) => {
@@ -298,5 +298,42 @@ describe('POST /webhook/github', () => {
     expect(res.statusCode).toBe(202);
     expect(orgClient.createRunnerToken).toHaveBeenCalledWith('org', 'repo');
     expect(defaultClient.createRunnerToken).not.toHaveBeenCalled();
+  });
+});
+
+describe('cancelled and foreign jobs', () => {
+  const send = (app: ReturnType<typeof buildApp>['app'], payload: object) => {
+    const body = JSON.stringify(payload);
+    return app.inject({
+      method: 'POST', url: '/webhook/github', payload: body,
+      headers: { 'content-type': 'application/json', 'x-hub-signature-256': sign(body), 'x-github-event': 'workflow_job' },
+    });
+  };
+
+  it('drops a queued job that was cancelled before it got a runner', async () => {
+    const { app, queue } = buildApp();
+    const event = workflowJobPayload();
+    await send(app, event);
+    expect(queue.depth).toBe(1);
+    await send(app, { ...event, action: 'completed', workflow_job: { ...event.workflow_job, conclusion: 'cancelled', runner_name: null } });
+    expect(queue.depth).toBe(0);
+  });
+
+  it("keeps the entry when the job ran on a sibling's runner, since the sibling now needs this one", async () => {
+    const { app, queue } = buildApp();
+    const event = workflowJobPayload();
+    await send(app, event);
+    await send(app, { ...event, action: 'completed', workflow_job: { ...event.workflow_job, conclusion: 'cancelled', runner_name: 'other' } });
+    await send(app, { ...event, action: 'completed', workflow_job: { ...event.workflow_job, conclusion: 'success', runner_name: 'other' } });
+    expect(queue.depth).toBe(1);
+  });
+
+  it('ignores jobs meant for GitHub-hosted runners', async () => {
+    const { app, queue, mockClient } = buildApp();
+    const event = workflowJobPayload();
+    const res = await send(app, { ...event, workflow_job: { ...event.workflow_job, labels: ['ubuntu-latest'] } });
+    expect(res.statusCode).toBe(200);
+    expect(queue.depth).toBe(0);
+    expect(mockClient.createRunnerToken).not.toHaveBeenCalled();
   });
 });

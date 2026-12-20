@@ -22,6 +22,7 @@
     "lint": "oxlint src/ bin/",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:cluster": "tsx scripts/cluster-smoke.ts",
     "test:integration": "vitest run -c vitest.integration.config.ts",
     "infra:init": "cd deploy/terraform && terraform init",
     "infra:plan": "cd deploy/terraform && terraform plan",

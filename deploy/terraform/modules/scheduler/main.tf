@@ -40,6 +40,27 @@ variable "tags" {
   default = {}
 }
 
+variable "min_replicas" {
+  type    = number
+  default = 1
+}
+variable "max_replicas" {
+  type    = number
+  default = 1
+}
+variable "redis_node_type" {
+  type    = string
+  default = "cache.t4g.small"
+}
+variable "github_extra_app_ids" {
+  type    = list(number)
+  default = []
+}
+variable "extra_environment" {
+  type    = map(string)
+  default = {}
+}
+
 # ALB + multi-AZ self-healing ASG is the default and the only mode used in AWS. The single-instance
 # path (false) exists for the local Floci emulator, which has no load balancers.
 variable "ha_enabled" {
@@ -194,6 +215,7 @@ resource "aws_iam_role_policy" "scheduler" {
           "arn:aws:ssm:${var.aws_region}:*:parameter${var.worker_token_ssm_parameter}",
           "arn:aws:ssm:${var.aws_region}:*:parameter${var.github_token_ssm_parameter}",
           "arn:aws:ssm:${var.aws_region}:*:parameter${var.github_app_key_ssm_parameter}",
+          "arn:aws:ssm:${var.aws_region}:*:parameter${var.github_app_key_ssm_parameter}-*",
           "arn:aws:ssm:${var.aws_region}:*:parameter${var.otel_env_ssm_parameter}",
         ]
       },
@@ -246,7 +268,73 @@ resource "aws_iam_instance_profile" "scheduler" {
   role        = aws_iam_role.scheduler.name
 }
 
+# ── Shared state for multiple replicas ────────────────────────────────────────
+# Created only when more than one scheduler can run. Holds the job queue, so it is multi-AZ with
+# failover, encrypted in transit, and reachable from the schedulers only.
+
 locals {
+  redis_enabled = var.ha_enabled && var.max_replicas > 1
+}
+
+resource "aws_security_group" "redis" {
+  count       = local.redis_enabled ? 1 : 0
+  name_prefix = "burstgrid-redis-"
+  vpc_id      = var.vpc_id
+  description = "BurstGrid scheduler state (schedulers only)"
+
+  ingress {
+    description     = "Schedulers"
+    from_port       = 6379
+    to_port         = 6379
+    protocol        = "tcp"
+    security_groups = [aws_security_group.scheduler.id]
+  }
+
+  tags = merge(var.tags, { Name = "burstgrid-redis" })
+}
+
+resource "aws_elasticache_subnet_group" "redis" {
+  count      = local.redis_enabled ? 1 : 0
+  name       = "burstgrid-scheduler"
+  subnet_ids = var.internal_subnet_ids
+  tags       = var.tags
+}
+
+resource "aws_elasticache_parameter_group" "redis" {
+  count  = local.redis_enabled ? 1 : 0
+  name   = "burstgrid-scheduler"
+  family = "redis7"
+
+  # Never drop queued jobs to make room.
+  parameter {
+    name  = "maxmemory-policy"
+    value = "noeviction"
+  }
+  tags = var.tags
+}
+
+resource "aws_elasticache_replication_group" "redis" {
+  count                      = local.redis_enabled ? 1 : 0
+  replication_group_id       = "burstgrid-scheduler"
+  description                = "BurstGrid scheduler queue and worker registry"
+  engine                     = "redis"
+  engine_version             = "7.1"
+  node_type                  = var.redis_node_type
+  num_cache_clusters         = 2
+  automatic_failover_enabled = true
+  multi_az_enabled           = true
+  transit_encryption_enabled = true
+  at_rest_encryption_enabled = true
+  parameter_group_name       = aws_elasticache_parameter_group.redis[0].name
+  subnet_group_name          = aws_elasticache_subnet_group.redis[0].name
+  security_group_ids         = [aws_security_group.redis[0].id]
+  snapshot_retention_limit   = 1
+  tags                       = var.tags
+}
+
+locals {
+  redis_url = local.redis_enabled ? "rediss://${aws_elasticache_replication_group.redis[0].primary_endpoint_address}:6379" : ""
+
   scheduler_userdata = templatefile("${path.module}/userdata.sh.tpl", {
     webhook_secret               = var.webhook_secret
     worker_token                 = var.worker_token
@@ -264,6 +352,9 @@ locals {
     s3_artifacts_bucket          = var.s3_artifacts_bucket
     spot_queue_url               = var.spot_queue_url
     aws_region                   = var.aws_region
+    redis_url                    = local.redis_url
+    extra_app_ids                = var.github_extra_app_ids
+    extra_environment            = var.extra_environment
   })
 }
 
@@ -326,7 +417,7 @@ resource "aws_instance" "scheduler" {
   }
 }
 
-# ── HA mode: ALB + self-healing ASG (desired=1) ───────────────────────────────
+# ── HA mode: ALB + self-healing ASG ───────────────────────────────
 # Replaces the single EC2 instance + EIP with a stable ALB endpoint and an ASG
 # that automatically relaunches the scheduler on an EC2 status-check or ALB
 # health-check failure — no manual terraform apply or EIP reassociation needed.
@@ -518,10 +609,10 @@ resource "aws_autoscaling_group" "scheduler" {
   count               = var.ha_enabled ? 1 : 0
   name_prefix         = "burstgrid-scheduler-"
   vpc_zone_identifier = var.subnet_ids
-  desired_capacity    = 1
-  min_size            = 1
-  max_size            = 2 # the second slot exists only so a rolling refresh can start the replacement first
-  target_group_arns   = [aws_lb_target_group.scheduler[0].arn]
+  min_size            = var.min_replicas
+  # A lone scheduler still needs a second slot, so a rolling refresh can start the replacement first.
+  max_size          = max(var.max_replicas, 2)
+  target_group_arns = [aws_lb_target_group.scheduler[0].arn]
 
   # ELB health check means an ALB-reported unhealthy target gets replaced too,
   # not just an EC2-level status check failure. Grace period covers apt-get +
@@ -558,6 +649,23 @@ resource "aws_autoscaling_group" "scheduler" {
 
   lifecycle {
     create_before_destroy = true
+  }
+}
+
+# Adds schedulers when their CPU runs hot and removes them when it drops. Safe in both directions: a
+# replica that stops hands its workers and their running jobs to the others.
+resource "aws_autoscaling_policy" "scheduler_cpu" {
+  count                     = local.redis_enabled && var.max_replicas > var.min_replicas ? 1 : 0
+  name                      = "burstgrid-scheduler-cpu"
+  autoscaling_group_name    = aws_autoscaling_group.scheduler[0].name
+  policy_type               = "TargetTrackingScaling"
+  estimated_instance_warmup = 180
+
+  target_tracking_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ASGAverageCPUUtilization"
+    }
+    target_value = 50
   }
 }
 

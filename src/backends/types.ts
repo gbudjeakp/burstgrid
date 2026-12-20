@@ -1,34 +1,13 @@
-import type { Job, ExecutionTier } from '../types/index.js';
+import type { ExecutionTier, WorkerRegistration } from '../types/index.js';
 
-export interface WorkerSnapshot {
-  workerId: string;
-  instanceId: string;
-  region: string;
-  availabilityZone: string;
-  totalSlots: number;
-  totalVcpus: number;
-  totalMemoryMiB: number;
-  capabilities: string[];
+/** A worker as shared between scheduler replicas: its registration plus the latest heartbeat. */
+export interface WorkerSnapshot extends WorkerRegistration {
   freeSlots: number;
   freeVcpus: number;
   freeMemoryMiB: number;
+  registeredAt: number; // unix ms
   lastSeen: number; // unix ms
-}
-
-export interface IQueueBackend {
-  enqueue(job: Job): Promise<void>;
-  removeById(jobId: string): Promise<void>;
-  requeue(job: Job): Promise<void>;
-  depth(): Promise<number>;
-  jobs(): AsyncGenerator<Job>;
-  subscribeJobNotifications(fn: () => void): Promise<void>;
-  close(): Promise<void>;
-}
-
-export interface IWorkerRegistryBackend {
-  upsert(snapshot: WorkerSnapshot): Promise<void>;
-  remove(workerId: string): Promise<void>;
-  close(): Promise<void>;
+  cordoned: boolean;
 }
 
 export interface JobEvent {

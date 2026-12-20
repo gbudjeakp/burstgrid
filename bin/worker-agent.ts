@@ -102,6 +102,7 @@ const agent = new WorkerAgent({
   workerToken: BURSTGRID_WORKER_TOKEN,
   useJailer: BURSTGRID_USE_JAILER === 'true',
   sshPublicKey: BURSTGRID_SSH_PUBLIC_KEY,
+  runnerIdleTimeoutMs: (cfg.worker?.runnerIdleTimeoutSec ?? 600) * 1_000,
 });
 
 const healthServer = startWorkerHealthServer(

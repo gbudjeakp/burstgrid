@@ -3,10 +3,12 @@ import rateLimit from '@fastify/rate-limit';
 import { JobQueue } from '../src/scheduler/queue.js';
 import { WorkerPool } from '../src/scheduler/worker-pool.js';
 import { Router } from '../src/scheduler/router.js';
-import { registerSchedulerRoutes } from '../src/scheduler/server.js';
-import { AppClient, AppClientRegistry } from '../src/github/runner.js';
-import { registerWebhookRoute } from '../src/github/webhook.js';
-import { Autoscaler, type TierFleet } from '../src/fleet/autoscaler.js';
+import { registerSchedulerRoutes, workerTokenCheck } from '../src/scheduler/server.js';
+import { ClusterCoordinator } from '../src/scheduler/cluster.js';
+import { JIT_PER_MINUTE, AppClient, AppClientRegistry } from '../src/github/runner.js';
+import { DEFAULT_MAX_QUEUE_DEPTH, registerWebhookRoute } from '../src/github/webhook.js';
+import { attachSharedProvisioning, unmarkProvisioned } from '../src/github/probe.js';
+import { Autoscaler, DEFAULT_MAX_SCALE_UP_JOBS, type TierFleet } from '../src/fleet/autoscaler.js';
 import { loadConfig, type AppCreds } from '../src/config/index.js';
 import { insecureDevMode, secretProblems } from '../src/config/security.js';
 import { initTelemetry, registerSchedulerObservers, recordSchedulerStart, logEvent } from '../src/telemetry/index.js';
@@ -59,9 +61,11 @@ if (secretIssues.length > 0) {
   }
 }
 
-const maxQueueDepth = Number(BURSTGRID_MAX_QUEUE_DEPTH ?? cfg.scheduler?.maxQueueDepth ?? 500);
+const configuredQueueDepth = Number(BURSTGRID_MAX_QUEUE_DEPTH ?? cfg.scheduler?.maxQueueDepth ?? 0);
+const maxQueueDepth = configuredQueueDepth || DEFAULT_MAX_QUEUE_DEPTH;
 
 const queue = new JobQueue();
+if (cfg.scheduler?.ignoreLabels) queue.setIgnoreLabels(cfg.scheduler.ignoreLabels);
 const pool  = new WorkerPool((lostJobs) => {
   for (const job of lostJobs) {
     logEvent('scheduler', 'warn', `re-queuing job ${job.id} from reaped worker`);
@@ -70,6 +74,7 @@ const pool  = new WorkerPool((lostJobs) => {
 }, {
   maxPackUtilization: cfg.scheduler?.maxPackUtilization,
   maxActiveJobsPerWorker: cfg.scheduler?.maxActiveJobsPerWorker,
+  labelMatching: cfg.scheduler?.labelMatching ?? 'any',
   largeJobShare: cfg.scheduler?.packing?.largeJobShare,
   maxReservedFraction: cfg.scheduler?.packing?.maxReservedFraction,
   reservationTtlMs: cfg.scheduler?.packing?.reservationTtlSec && cfg.scheduler.packing.reservationTtlSec * 1_000,
@@ -83,8 +88,13 @@ let draining = false;
 
 const backends = createBackends(queue);
 
-if (backends.redisQueue)   queue.attachRedis(backends.redisQueue);
-if (backends.redisWorkers) pool.attachRedis(backends.redisWorkers);
+// Redis makes this process one replica of a cluster; without it, it must be the only scheduler.
+const cluster = backends.redis ? new ClusterCoordinator(backends.redis, pool, queue, metaCache) : undefined;
+if (backends.redis) {
+  queue.attachRedis(backends.redis);
+  router.attachRedis(backends.redis);
+  attachSharedProvisioning(backends.redis);
+}
 if (backends.jobHistory)   router.attachHistory(backends.jobHistory);
 router.attachJobMetaCache(metaCache);
 if (cfg.scheduler?.concurrencyLimits || cfg.scheduler?.defaultRepoConcurrency) {
@@ -104,15 +114,14 @@ function handleJobTimeout(jobId: string, meta: import('../src/scheduler/job-meta
     runId: meta.runId, tier: meta.tier, labels: meta.labels, timestamp: new Date(),
   }).catch(err => logEvent('watchdog', 'error', 'history error:', err));
   metaCache.delete(jobId);
+  // Never reported in: let the reconciler provision another runner if GitHub still shows the job queued.
+  if (meta.lastStatusAt === undefined && meta.githubJobId !== undefined) unmarkProvisioned(meta.githubJobId);
 }
 
 const watchdog = new JobWatchdog(metaCache, handleJobTimeout, {
   dispatchTimeoutMs: cfg.worker?.dispatchTimeoutMs,
   jobTimeoutMs:      cfg.worker?.jobTimeoutMs,
 });
-
-// Restore any jobs that were queued before the last restart
-await queue.restoreFromRedis();
 
 registerSchedulerObservers(
   () => queue.depth,
@@ -132,20 +141,31 @@ const ghClient = GITHUB_TOKEN
   : AppClient.fromGitHubApp(Number(GITHUB_APP_ID), GITHUB_PRIVATE_KEY_PATH!);
 
 const defaultScope = cfg.scheduler?.runnerScope ?? 'repo';
-ghClient.withRunnerScope(defaultScope);
+const runnerGroupId = cfg.scheduler?.runnerGroupId ?? 1;
+ghClient.withRunnerScope(defaultScope).withRunnerGroup(runnerGroupId);
 const registry = AppClientRegistry.fromDefault(ghClient);
 const clientFromCreds = (creds: AppCreds, scope: 'repo' | 'org'): AppClient => {
   const key = creds.privateKeyEnv ? (process.env[creds.privateKeyEnv] ?? '').replace(/\\n/g, '\n') : null;
   const client = key
     ? AppClient.fromGitHubAppKey(creds.appId, key)
     : AppClient.fromGitHubApp(creds.appId, creds.privateKeyPath!);
-  return client.withRunnerScope(scope);
+  return client.withRunnerScope(scope).withRunnerGroup(runnerGroupId);
 };
 for (const extra of cfg.scheduler?.extraApps ?? []) registry.registerDefault(clientFromCreds(extra, defaultScope));
 for (const [org, orgCfg] of Object.entries(cfg.orgs ?? {})) {
   const scope = orgCfg.runnerScope ?? defaultScope;
   registry.register(org, clientFromCreds(orgCfg, scope));
   for (const extra of orgCfg.extraApps ?? []) registry.addApp(org, clientFromCreds(extra, scope));
+}
+
+router.attachTokenSource({
+  createRunnerToken: (owner, repo) => registry.clientFor(owner).createRunnerToken(owner, repo),
+});
+
+if (cfg.scheduler?.jitRunners) {
+  const shared = backends.redis;
+  const claim = shared && ((appId: string) => shared.takeBudget(`jit:${appId}`, JIT_PER_MINUTE, 60_000));
+  router.attachJitSource(job => registry.createJitConfig(job, claim));
 }
 
 const app = Fastify({ logger: { level: 'info' } });
@@ -165,13 +185,17 @@ app.addContentTypeParser('application/json', { parseAs: 'buffer' }, parseBodyAsJ
 app.addContentTypeParser('*', { parseAs: 'buffer' }, parseBodyAsJson);
 
 const rl = cfg.scheduler ?? {};
+const isWorker = workerTokenCheck(BURSTGRID_WORKER_TOKEN);
 await app.register(rateLimit, {
+  // Behind a load balancer every worker shares a few source addresses. Authenticated workers are trusted,
+  // and health checks must never be limited, so this only slows down callers without a valid token.
+  allowList: req => isWorker(req) || (req.url ?? '').startsWith('/health'),
   max: rl.rateLimitMax ?? 1000,
   timeWindow: rl.rateLimitWindow ?? '1 minute',
 });
 
 registerSchedulerRoutes(app, pool, queue, BURSTGRID_WORKER_TOKEN,
-  { cache: metaCache, history: backends.jobHistory, isDraining: () => draining });
+  { cache: metaCache, history: backends.jobHistory, isDraining: () => draining, cluster });
 
 const reconciler = new Reconciler(
   registry, queue, () => draining, maxQueueDepth,
@@ -179,7 +203,10 @@ const reconciler = new Reconciler(
   process.env.BURSTGRID_RECONCILE_INTERVAL_MS
     ? parseInt(process.env.BURSTGRID_RECONCILE_INTERVAL_MS, 10)
     : 120_000,
+  () => cluster?.isLeader ?? true,
+  (owner, repo) => cluster?.announceRepo(owner, repo),
 );
+cluster?.onRepoSeen((owner, repo) => reconciler.trackRepo(owner, repo));
 registerWebhookRoute(app, BURSTGRID_WEBHOOK_SECRET, queue, registry, maxQueueDepth, () => draining, reconciler);
 
 // Fleet config: BURSTGRID_FLEETS env (JSON) > burstgrid.config.yaml > legacy single-template env vars
@@ -202,12 +229,21 @@ const autoscalerEnabled = cfg.autoscaler?.enabled !== false;
 const autoscaler = new Autoscaler(
   pool, queue, fleets,
   cfg.autoscaler?.evaluationIntervalSec ? cfg.autoscaler.evaluationIntervalSec * 1_000 : undefined,
+  // An explicit queue depth has always doubled as the spend limit, so a larger one keeps its meaning.
+  cfg.autoscaler?.maxScaleUpJobs ?? Math.max(DEFAULT_MAX_SCALE_UP_JOBS, configuredQueueDepth),
 );
-if (autoscalerEnabled) autoscaler.start();
+if (cluster) autoscaler.attachCluster(cluster);
+// Load the shared queue and join the cluster once labels, limits and fleets are in place.
+await cluster?.start();
+backends.sqsPoller?.start();
+if (autoscalerEnabled) {
+  autoscaler.start();
+  router.onCapacityNeeded(() => autoscaler.requestCapacity());
+}
 else logEvent('scheduler', 'info', 'autoscaler disabled via config');
 
 const spotMonitor = BURSTGRID_SPOT_QUEUE_URL
-  ? new SpotInterruptionMonitor(BURSTGRID_SPOT_QUEUE_URL, pool, queue, autoscaler)
+  ? new SpotInterruptionMonitor(BURSTGRID_SPOT_QUEUE_URL, pool, queue, autoscaler, undefined, cluster)
   : null;
 spotMonitor?.start();
 
@@ -216,12 +252,20 @@ const drainTimeoutMs = cfg.scheduler?.drainTimeoutMs ?? 5 * 60 * 1_000;
 const shutdown = async () => {
   draining = true;
   logEvent('scheduler', 'info', `draining — ${queue.depth} queued, ${metaCache.size} in-flight`);
-  const drained = await Promise.race([
-    awaitDrain(queue, metaCache).then(() => true),
-    new Promise<boolean>(r => setTimeout(() => r(false), drainTimeoutMs)),
-  ]);
-  if (!drained) {
-    logEvent('scheduler', 'warn', `drain timeout — ${queue.depth} queued, ${metaCache.size} in-flight jobs abandoned`);
+  if (cluster) {
+    // The queue and running jobs live in Redis; other replicas carry on with them.
+    backends.sqsPoller?.stop();
+    await router.stop();
+    await cluster.stop();
+    pool.disconnectAll();
+  } else {
+    const drained = await Promise.race([
+      awaitDrain(queue, metaCache).then(() => true),
+      new Promise<boolean>(r => setTimeout(() => r(false), drainTimeoutMs)),
+    ]);
+    if (!drained) {
+      logEvent('scheduler', 'warn', `drain timeout — ${queue.depth} queued, ${metaCache.size} in-flight jobs abandoned`);
+    }
   }
   watchdog.stop();
   autoscaler.stop();

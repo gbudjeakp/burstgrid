@@ -282,10 +282,10 @@
 <figcaption>The autoscaler launches and retires AWS hosts. Each job runs in its own microVM that is destroyed on exit.</figcaption>
 </figure>
 <ol>
-  <li><strong>Webhook.</strong> GitHub sends a signed <code>workflow_job</code> event. The scheduler checks the HMAC signature, then queues the job. If the queue is full it returns 503 and GitHub retries for up to 72 hours.</li>
+  <li><strong>Webhook.</strong> GitHub sends a signed <code>workflow_job</code> event. The scheduler checks the HMAC signature, then queues the job. If the queue is full it returns 503; GitHub does not retry, so the reconciler picks the job up later.</li>
   <li><strong>Token.</strong> The scheduler uses your GitHub App to mint a one-time runner registration token. After five consecutive GitHub API failures a circuit breaker opens until the API recovers.</li>
   <li><strong>Dispatch.</strong> The router matches the job's size label against every connected worker's free vCPU and memory, then pushes the assignment over the worker's open SSE connection. Typical latency is under 5 ms.</li>
-  <li><strong>Boot.</strong> The worker boots a Firecracker microVM. Runner and cache secrets are delivered through Firecracker MMDS, so they never appear in the guest's <code>/proc/cmdline</code>. Inside, <code>vm-init.sh</code> registers an ephemeral runner and runs the job. When it exits the VM and its disk are thrown away.</li>
+  <li><strong>Boot.</strong> The worker boots a Firecracker microVM. Runner and cache secrets are delivered through Firecracker MMDS, so they never appear in the guest's <code>/proc/cmdline</code>. Inside, <code>vm-init.sh</code> registers an ephemeral runner while Docker starts, then runs the job. With <code>scheduler.jitRunners: true</code> the scheduler gets a ready-made runner config from GitHub instead and the VM skips registration. That costs one API call per job, limited to 150 a minute per GitHub App; jobs over the limit register as usual. Rebuild your VM images before turning it on. When it exits the VM and its disk are thrown away.</li>
 </ol>
 
 <h2 id="quick-start">Quick start</h2>
@@ -366,7 +366,7 @@ GITHUB_PRIVATE_KEY_FILE=/run/secrets/github-app.pem</code></pre>
 <tr><td><code>BURSTGRID_FLEETS</code></td><td>Fleet JSON. Terraform renders it. For manual setups prefer <code>autoscaler.fleets</code> in YAML.</td></tr>
 <tr><td><code>BURSTGRID_SPOT_QUEUE_URL</code></td><td>SQS queue of EC2 spot interruption warnings. Set by Terraform.</td></tr>
 <tr><td><code>BURSTGRID_ADDR</code> / <code>BURSTGRID_PORT</code></td><td>Bind address and port. Defaults <code>0.0.0.0</code> and <code>8080</code>.</td></tr>
-<tr><td><code>BURSTGRID_MAX_QUEUE_DEPTH</code></td><td>Queue limit before the webhook returns 503 so GitHub retries.</td></tr>
+<tr><td><code>BURSTGRID_MAX_QUEUE_DEPTH</code></td><td>Queue limit before the webhook returns 503 (default 20000). The reconciler picks refused jobs up later.</td></tr>
 <tr><td><code>BURSTGRID_WATCHED_REPOS</code></td><td>Comma-separated <code>owner/repo</code> list the reconciler polls for jobs whose webhook was missed.</td></tr>
 <tr><td><code>BURSTGRID_RECONCILE_INTERVAL_MS</code></td><td>Reconciler interval. Default 120 s.</td></tr>
 <tr><td><code>BURSTGRID_AUTOSCALER</code></td><td><code>true</code> or <code>false</code>, overrides <code>autoscaler.enabled</code>.</td></tr>
@@ -404,7 +404,7 @@ GITHUB_PRIVATE_KEY_FILE=/run/secrets/github-app.pem</code></pre>
 <tbody>
 <tr><td><code>BURSTGRID_CONFIG</code></td><td>Path to the config file. Default <code>burstgrid.config.yaml</code>.</td></tr>
 <tr><td><code>OTEL_EXPORTER_OTLP_ENDPOINT</code></td><td>Enables OpenTelemetry metrics, traces and logs, including per-VM CPU and memory.</td></tr>
-<tr><td><code>BURSTGRID_REDIS_URL</code></td><td>Redis queue and worker registry. See <a href="#backends">Backends</a>.</td></tr>
+<tr><td><code>BURSTGRID_REDIS_URL</code></td><td>Shared, durable queue. Required for more than one scheduler. See <a href="#backends">Backends</a>.</td></tr>
 <tr><td><code>BURSTGRID_SQS_QUEUE_URL</code> / <code>_REGION</code></td><td>SQS job queue. Not the spot queue.</td></tr>
 <tr><td><code>BURSTGRID_DYNAMODB_TABLE</code> / <code>_REGION</code></td><td>Job event history and webhook de-duplication.</td></tr>
 <tr><td><code>BURSTGRID_S3_BUCKET</code></td><td>Artifact bucket used by <code>build</code>, <code>deploy</code> and <code>bake-ami</code>.</td></tr>
@@ -555,6 +555,7 @@ route53_zone_id       = "Z0123456789"</code></pre>
       slotsPerWorker: 8
       warmFreeSlots: 16   # at most 2 spare hosts, only during bursts</code></pre></li>
   <li><strong>Recommended warm setup.</strong> Combine three layers: <code>warmFreeSlots</code> for bursts (no cost when idle), <code>minIdleWorkers: 1</code> on your busiest fleet for an always-ready host, and the snapshot pool for millisecond microVM starts on hosts that are already up.</li>
+  <li><strong>Scale-up.</strong> A job that finds no host with room triggers a scale-up about a second later. A timer also checks every 30 s.</li>
   <li><strong>Scale-down.</strong> Idle workers terminate after 300 s (<code>scaleDownAfterIdleSec</code>), so a fleet scales to zero by default. Set <code>minIdleWorkers</code> to keep a fixed number of hosts running.</li>
   <li><strong>Snapshot pool.</strong> <code>BURSTGRID_SNAPSHOT_POOL_SIZE=4</code> keeps pre-booted microVM snapshots on each worker, so a job starts from a restore in a few milliseconds instead of a 150 ms cold boot. The pool refills in the background.</li>
   <li><strong>Per-repo limits.</strong> Cap concurrency per repo. Jobs over the cap queue rather than drop.

@@ -92,7 +92,7 @@ describe('AppClient rate limit handling (PAT mode)', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     const client = AppClient.fromToken('pat-abc');
-    const token = await client.createRunnerToken('acme', 'repo');
+    const { token } = await client.createRunnerToken('acme', 'repo');
 
     expect(token).toBe('tok-123');
     expect(recordGithubRateLimit).toHaveBeenCalledWith('acme', 4999, 5000);
@@ -197,5 +197,73 @@ describe('AppClient org runner scope (PAT mode)', () => {
     await client.createRunnerToken('acme', 'app');
     expect(fetchMock.mock.calls[0][0]).toContain('/orgs/acme/actions/runners/registration-token');
     expect(client.runnerUrl('acme', 'app')).toBe('https://github.com/acme');
+  });
+});
+
+describe('AppClient runner token cache', () => {
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it('shares one token between concurrent and later jobs, then renews it before it expires', async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const fetchMock = vi.fn(async () => mockResponse(201, { token: `t${++n}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() }));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = AppClient.fromToken('pat');
+
+    const burst = await Promise.all(Array.from({ length: 50 }, () => client.createRunnerToken('acme', 'app')));
+    expect(new Set(burst.map(t => t.token))).toEqual(new Set(['t1']));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    await client.createRunnerToken('acme', 'other'); // repo-scoped tokens are per repo
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    vi.advanceTimersByTime(45 * 60_000);
+    expect((await client.createRunnerToken('acme', 'app')).token).toBe('t3');
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('just-in-time runner configs', () => {
+  const job = { id: 'job-1', owner: 'acme', repo: 'app', labels: ['self-hosted', 'big'] };
+  const client = (): AppClient => AppClient.fromToken('pat');
+  afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  it('asks for a uniquely named runner with the job\'s own labels', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => mockResponse(201, { runner: { id: 1 }, encoded_jit_config: 'cfg' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const c = client().withRunnerGroup(7);
+    expect(await c.createJitConfig(job)).toBe('cfg');
+    await c.createJitConfig(job);
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/repos\/acme\/app\/actions\/runners\/generate-jitconfig$/);
+    const [a, b] = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body as string));
+    expect(a).toMatchObject({ runner_group_id: 7, labels: ['self-hosted', 'big'] });
+    expect(a.name).toMatch(/^burstgrid-job-1-/);
+    expect(a.name).not.toBe(b.name); // a requeued job must not clash with its first runner
+  });
+
+  it('pauses after a failure, without affecting registration tokens', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => (url.includes('jitconfig')
+      ? mockResponse(403, { message: 'Resource not accessible' })
+      : mockResponse(201, { token: 'reg', expires_at: new Date(Date.now() + 3_600_000).toISOString() }))));
+    const registry = AppClientRegistry.fromDefault(client());
+    const [c] = registry.jitClientsFor('acme');
+    await expect(c.createJitConfig(job)).rejects.toThrow('403');
+    expect(registry.jitClientsFor('acme')).toEqual([]);
+    expect((await c.createRunnerToken('acme', 'app')).token).toBe('reg');
+    vi.advanceTimersByTime(60_001);
+    expect(registry.jitClientsFor('acme')).toEqual([c]);
+  });
+
+  it('stays under the per-minute budget and spreads over extra Apps', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => mockResponse(201, { encoded_jit_config: 'cfg' })));
+    const first = client();
+    const registry = AppClientRegistry.fromDefault(first);
+    for (let i = 0; i < 150; i++) await first.createJitConfig(job);
+    expect(registry.jitClientsFor('acme')).toEqual([]);
+    const second = client();
+    registry.register('acme', second);
+    expect(registry.jitClientsFor('acme')).toEqual([second]);
+    expect(await registry.createJitConfig(job, async () => false)).toBeUndefined(); // used up by other replicas
   });
 });

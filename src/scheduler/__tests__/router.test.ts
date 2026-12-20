@@ -228,3 +228,152 @@ describe('Router — per-repo concurrency limits', () => {
     expect(lf.call(router, 'other', 'repo-a')).toBeUndefined();
   });
 });
+
+describe('Router token refresh and capacity reuse', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('swaps in a fresh runner token for a job that waited too long', async () => {
+    const queue = new JobQueue();
+    const pool = new WorkerPool();
+    const router = new Router(queue, pool);
+    const createRunnerToken = vi.fn().mockResolvedValue({ token: 'fresh', expiresAt: Date.now() + 5 * 3_600_000, runnerUrl: 'u' });
+    router.attachTokenSource({ createRunnerToken });
+    void queue.enqueue({ ...makeJob('old'), tokenExpiresAt: Date.now() + 3_600_000 });
+    vi.advanceTimersByTime(58 * 60_000);
+
+    pool.register(worker('w1'));
+    const stream = mockStream();
+    pool.setStream('w1', stream);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(createRunnerToken).toHaveBeenCalledOnce();
+    expect(stream.written).toHaveLength(1);
+    expect(JSON.parse(stream.written[0].slice(6)).runnerToken).toBe('fresh');
+  });
+
+  it('reuses capacity as soon as a job finishes, without waiting for a heartbeat', () => {
+    const queue = new JobQueue();
+    const pool = new WorkerPool();
+    new Router(queue, pool);
+    pool.register({ ...worker('w1'), totalSlots: 1 });
+    const stream = mockStream();
+    pool.setStream('w1', stream);
+    void queue.enqueue(makeJob('a'));
+    void queue.enqueue(makeJob('b'));
+    expect(stream.written).toHaveLength(1);
+    pool.releaseJob('w1', 'a');
+    vi.advanceTimersByTime(500);
+    expect(stream.written).toHaveLength(2);
+  });
+
+  it('keeps running jobs counted when their worker re-registers', () => {
+    const queue = new JobQueue();
+    const pool = new WorkerPool();
+    new Router(queue, pool);
+    pool.register({ ...worker('w1'), totalSlots: 1 });
+    pool.setStream('w1', mockStream());
+    void queue.enqueue(makeJob('a'));
+    pool.register({ ...worker('w1'), totalSlots: 1 });
+    expect(pool.bestWorker(['linux'], 1, 1)).toBeNull();
+  });
+
+  it('reports jobs the worker never received, but not ones just dispatched', () => {
+    const pool = new WorkerPool();
+    pool.register(worker('w1'));
+    pool.trackJob('w1', makeJob('lost'));
+    const hb = { workerId: 'w1', freeSlots: 4, usedSlots: 0, freeVcpus: 16, freeMemoryMiB: 32_768, jobIds: [] };
+    expect(pool.heartbeat(hb)).toEqual([]);
+    vi.advanceTimersByTime(61_000);
+    expect(pool.heartbeat(hb).map(j => j.id)).toEqual(['lost']);
+    expect(pool.heartbeat({ ...hb, jobIds: ['lost'] })).toEqual([]);
+    expect(pool.heartbeat({ ...hb, jobIds: undefined })).toEqual([]); // older agent
+  });
+
+  it('asks for capacity once per job that finds no room, and not for jobs that fit', () => {
+    const queue = new JobQueue();
+    const pool = new WorkerPool();
+    const router = new Router(queue, pool);
+    const starved = vi.fn();
+    router.onCapacityNeeded(starved);
+    pool.register({ ...worker('w1'), totalSlots: 1 });
+    pool.setStream('w1', mockStream());
+    void queue.enqueue(makeJob('fits'));
+    expect(starved).not.toHaveBeenCalled();
+    void queue.enqueue(makeJob('waits-1'));
+    void queue.enqueue(makeJob('waits-2'));
+    vi.advanceTimersByTime(30_000);
+    expect(starved).toHaveBeenCalledTimes(2);
+  });
+
+  describe('just-in-time runner configs', () => {
+    function setup(jit: () => Promise<string | undefined>, jitRunners = true) {
+      const queue = new JobQueue();
+      const pool = new WorkerPool();
+      const router = new Router(queue, pool);
+      const source = vi.fn(jit);
+      router.attachJitSource(source);
+      pool.register({ ...worker('w1'), jitRunners });
+      const stream = mockStream();
+      pool.setStream('w1', stream);
+      return { queue, pool, router, source, stream, sent: () => stream.written.map(w => JSON.parse(w.slice(6))) };
+    }
+
+    it('sends the config along with the fallback token', async () => {
+      const t = setup(async () => 'jit');
+      void t.queue.enqueue(makeJob('a'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.sent()).toEqual([expect.objectContaining({ jobId: 'a', jitConfig: 'jit', runnerToken: 't' })]);
+    });
+
+    it('falls back to the token when the config fails or no App can afford one', async () => {
+      for (const source of [async () => { throw new Error('403'); }, async () => undefined]) {
+        const t = setup(source);
+        void t.queue.enqueue(makeJob('a'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.sent()).toHaveLength(1);
+        expect(t.sent()[0].jitConfig).toBeUndefined();
+        expect(t.sent()[0].runnerToken).toBe('t');
+      }
+    });
+
+    it('stops waiting for GitHub after 5 seconds', async () => {
+      const t = setup(() => new Promise(() => {}));
+      void t.queue.enqueue(makeJob('a'));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(t.sent()).toEqual([expect.objectContaining({ jobId: 'a', runnerToken: 't' })]);
+    });
+
+    it('spends no API call on workers that cannot use one', async () => {
+      const t = setup(async () => 'jit', false);
+      void t.queue.enqueue(makeJob('a'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.source).not.toHaveBeenCalled();
+      expect(t.sent()).toHaveLength(1);
+    });
+
+    it('requeues the job when the worker stops listening meanwhile', async () => {
+      let finish!: (v: string) => void;
+      const t = setup(() => new Promise(r => { finish = r; }));
+      void t.queue.enqueue(makeJob('a'));
+      await vi.advanceTimersByTimeAsync(0);
+      (t.stream as unknown as { writable: boolean }).writable = false;
+      finish('jit');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(t.sent()).toHaveLength(0);
+      expect(t.queue.depth).toBe(1);
+      expect(t.pool.isRunning('w1', 'a')).toBe(false);
+    });
+
+    it('waits for pending configs before stopping', async () => {
+      let finish!: (v: string) => void;
+      const t = setup(() => new Promise(r => { finish = r; }));
+      void t.queue.enqueue(makeJob('a'));
+      await vi.advanceTimersByTimeAsync(0);
+      const stopped = t.router.stop();
+      finish('jit');
+      await stopped;
+      expect(t.sent()).toHaveLength(1);
+    });
+  });
+});

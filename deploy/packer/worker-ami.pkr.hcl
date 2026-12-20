@@ -32,7 +32,7 @@ variable "arch" {
   default     = "arm64"
   validation {
     condition     = contains(["arm64", "x86_64"], var.arch)
-    error_message = "arch must be arm64 or x86_64."
+    error_message = "Arch must be arm64 or x86_64."
   }
 }
 variable "instance_type" {
@@ -124,17 +124,22 @@ build {
       "VMLINUX_KEY=vmlinux-$FC_ARCH",
       "/usr/local/bin/aws s3 cp s3://$S3_BUCKET/$VMLINUX_KEY /var/lib/burstgrid/vmlinux || { VMLINUX_KEY=vmlinux; /usr/local/bin/aws s3 cp s3://$S3_BUCKET/$VMLINUX_KEY /var/lib/burstgrid/vmlinux; }",
       "/usr/local/bin/aws s3 cp s3://$S3_BUCKET/rootfs-$ROOTFS_ARCH.img.gz /tmp/rootfs.img.gz",
-      "gunzip -c /tmp/rootfs.img.gz | sudo tee /var/lib/burstgrid/rootfs.img > /dev/null",
+      "gunzip -c /tmp/rootfs.img.gz | sudo dd of=/var/lib/burstgrid/rootfs.img bs=1M iflag=fullblock conv=sparse status=none",
       "rm /tmp/rootfs.img.gz",
+
+      # Optional ubuntu-docker image, so hosts don't download it on every boot
+      "IMAGE_KEY=rootfs-$ROOTFS_ARCH-ubuntu-docker.img.gz",
+      "IMAGE_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key $IMAGE_KEY --query ETag --output text 2>/dev/null | tr -d '\"') || IMAGE_ETAG=",
+      "if [ -n \"$IMAGE_ETAG\" ]; then sudo mkdir -p /var/lib/burstgrid/images; /usr/local/bin/aws s3 cp s3://$S3_BUCKET/$IMAGE_KEY /tmp/image.img.gz; gunzip -c /tmp/image.img.gz | sudo dd of=/var/lib/burstgrid/images/ubuntu-docker.img bs=1M iflag=fullblock conv=sparse status=none; rm /tmp/image.img.gz; fi",
 
       # Record the exact S3 object versions baked in, so userdata.sh.tpl can detect drift
       # at boot (S3 updated since this AMI was built) and re-download only what's stale
       # instead of silently trusting a possibly-outdated baked copy. Firecracker itself
       # isn't tracked here — it's pinned by firecracker_version and fetched from GitHub,
       # not iterated on in S3 the way rootfs.img/vmlinux are.
-      "VMLINUX_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key $VMLINUX_KEY --query ETag --output text | tr -d '\\"')",
-      "ROOTFS_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key rootfs-$ROOTFS_ARCH.img.gz --query ETag --output text | tr -d '\\"')",
-      "printf 'vmlinux=%s\\nrootfs=%s\\n' \"$VMLINUX_ETAG\" \"$ROOTFS_ETAG\" | sudo tee /var/lib/burstgrid/.baked-versions > /dev/null",
+      "VMLINUX_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key $VMLINUX_KEY --query ETag --output text | tr -d '\"')",
+      "ROOTFS_ETAG=$(/usr/local/bin/aws s3api head-object --bucket $S3_BUCKET --key rootfs-$ROOTFS_ARCH.img.gz --query ETag --output text | tr -d '\"')",
+      "printf 'vmlinux=%s\\nrootfs=%s\\nubuntu-docker=%s\\n' \"$VMLINUX_ETAG\" \"$ROOTFS_ETAG\" \"$IMAGE_ETAG\" | sudo tee /var/lib/burstgrid/.baked-versions > /dev/null",
     ]
   }
 

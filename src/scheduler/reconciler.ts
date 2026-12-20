@@ -7,6 +7,8 @@ import { logEvent } from '../telemetry/index.js';
 const INACTIVE_PRUNE_MS = 6 * 60 * 60_000; // 6 hours
 /** Max simultaneous GitHub API calls during a reconcile cycle. */
 const RECONCILE_CONCURRENCY = 5;
+/** A webhook reconciles its repo right away, but a busy repo at most this often: each pass costs an API call per active run. */
+const IMMEDIATE_INTERVAL_MS = 30_000;
 
 export class Reconciler {
   /** Repos seen from webhook events, added to the watch set automatically. */
@@ -15,6 +17,7 @@ export class Reconciler {
   private readonly lastActiveAt = new Map<string, number>();
   /** Repos with an in-flight immediate reconcile; prevents duplicate API calls from concurrent webhooks. */
   private readonly pendingImmediate = new Set<string>();
+  private readonly lastImmediateAt = new Map<string, number>();
   private timer?: NodeJS.Timeout;
 
   constructor(
@@ -24,6 +27,10 @@ export class Reconciler {
     private readonly maxQueueDepth: number,
     watched: string[] = [],
     private readonly intervalMs = 15_000,
+    /** With several scheduler replicas, only the leader polls every repo. */
+    private readonly isLeader: () => boolean = () => true,
+    /** Called when a webhook reveals a repo, so other replicas can watch it too. */
+    private readonly onNewRepo?: (owner: string, repo: string) => void,
   ) {
     for (const r of watched) {
       if (r.includes('/')) {
@@ -48,15 +55,20 @@ export class Reconciler {
    */
   triggerNow(owner: string, repo: string): void {
     const key = `${owner}/${repo}`;
-    this.repos.add(key);
+    if (!this.repos.has(key)) {
+      this.trackRepo(owner, repo);
+      this.onNewRepo?.(owner, repo);
+    }
     if (this.isDraining() || this.pendingImmediate.has(key)) return;
     this.pendingImmediate.add(key);
+    const wait = (this.lastImmediateAt.get(key) ?? -Infinity) + IMMEDIATE_INTERVAL_MS - Date.now();
     setTimeout(() => {
       this.pendingImmediate.delete(key);
+      this.lastImmediateAt.set(key, Date.now());
       void this.reconcileRepo(owner, repo).catch(err =>
         logEvent('reconciler', 'error', `immediate ${key}:`, err),
       );
-    }, 250);
+    }, Math.max(250, wait));
   }
 
   /** Reconcile immediately on startup, then on a fixed interval. */
@@ -71,6 +83,7 @@ export class Reconciler {
   }
 
   private async reconcileAll(): Promise<void> {
+    if (!this.isLeader()) return;
     const repos = [...this.repos];
     // Process in parallel batches to avoid sequential API round-trips
     for (let i = 0; i < repos.length; i += RECONCILE_CONCURRENCY) {
@@ -92,6 +105,7 @@ export class Reconciler {
       if ((this.lastActiveAt.get(fullName) ?? 0) < cutoff) {
         this.repos.delete(fullName);
         this.lastActiveAt.delete(fullName);
+        this.lastImmediateAt.delete(fullName);
         logEvent('reconciler', 'info', `pruned inactive repo ${fullName}`);
       }
     }

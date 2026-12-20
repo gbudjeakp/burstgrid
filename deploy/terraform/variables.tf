@@ -92,6 +92,7 @@ variable "fleets" {
     name                  = string              # e.g. "medium" — must be unique
     instance_type         = string              # e.g. "m6g.large"
     slots_per_worker      = number              # concurrent jobs per host
+    warm_free_slots       = optional(number)    # free slots kept ready for bursts, at most; unset = none
     max_workers           = optional(number)    # ceiling on total workers; unset = auto (demand + learned account quota)
     scale_up_threshold    = optional(number, 1) # queued jobs before launching a new host
     capacity_type         = optional(string, "spot")
@@ -130,6 +131,17 @@ variable "github_app_id" {
   description = "GitHub App ID (alternative to github_token — requires SSM parameter)"
   type        = number
   default     = 0
+}
+
+variable "github_extra_app_ids" {
+  description = "More GitHub Apps installed on the same org. Each has its own API quota and calls spread across them. Store each private key in SSM as <ssm_parameter_prefix>/github-app-private-key-<app id>. Requires secret_source=ssm."
+  type        = list(number)
+  default     = []
+
+  validation {
+    condition     = length(var.github_extra_app_ids) == 0 || var.secret_source == "ssm"
+    error_message = "github_extra_app_ids requires secret_source = \"ssm\"."
+  }
 }
 
 # ── Secrets ────────────────────────────────────────────────────────────────────
@@ -188,6 +200,42 @@ variable "otel_collector_version" {
   description = "OpenTelemetry Collector Contrib version to install on non-baked hosts."
   type        = string
   default     = "0.116.0"
+}
+
+# ── Scheduler scaling ──────────────────────────────────────────────────────────
+
+variable "scheduler_min_replicas" {
+  description = "Schedulers that always run. Use 2 or more to survive losing one without a pause."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.scheduler_min_replicas >= 1
+    error_message = "scheduler_min_replicas must be at least 1."
+  }
+}
+
+variable "scheduler_max_replicas" {
+  description = "Most schedulers to scale out to (on CPU). Above 1, a multi-AZ ElastiCache Redis is created to hold the shared queue, which adds cost."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.scheduler_max_replicas >= var.scheduler_min_replicas
+    error_message = "scheduler_max_replicas must be at least scheduler_min_replicas."
+  }
+}
+
+variable "scheduler_redis_node_type" {
+  description = "ElastiCache node type for the shared queue (only with scheduler_max_replicas > 1)."
+  type        = string
+  default     = "cache.t4g.small"
+}
+
+variable "scheduler_extra_environment" {
+  description = "More environment variables for the scheduler, e.g. { BURSTGRID_MAX_SCALE_UP_JOBS = \"5000\" }. Not for secrets: values are stored in Terraform state."
+  type        = map(string)
+  default     = {}
 }
 
 # ── Scheduler availability ──────────────────────────────────────────────────────

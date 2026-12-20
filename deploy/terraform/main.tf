@@ -128,6 +128,7 @@ locals {
         arch                  = f.arch
       },
       f.max_workers != null ? { maxWorkers = f.max_workers } : {},
+      f.warm_free_slots != null ? { warmFreeSlots = f.warm_free_slots } : {},
       f.instance_types != null ? { instanceTypes = f.instance_types } : {},
       f.instance_vcpus != null ? { instanceVcpus = f.instance_vcpus } : {},
       f.instance_memory_mib != null ? { instanceMemoryMiB = f.instance_memory_mib } : {},
@@ -242,6 +243,11 @@ module "scheduler" {
   s3_artifacts_bucket          = var.s3_artifacts_bucket
   spot_queue_url               = module.worker_fleet.spot_queue_url
   worker_iam_role_arn          = module.worker_fleet.worker_role_arn
+  min_replicas                 = var.scheduler_min_replicas
+  max_replicas                 = var.scheduler_max_replicas
+  redis_node_type              = var.scheduler_redis_node_type
+  github_extra_app_ids         = var.github_extra_app_ids
+  extra_environment            = var.scheduler_extra_environment
   aws_region                   = var.aws_region
   tags                         = var.tags
 }

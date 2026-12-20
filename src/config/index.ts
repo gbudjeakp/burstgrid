@@ -59,6 +59,10 @@ const ConfigSchema = z.object({
     /** More GitHub Apps for the default pool; API calls spread across them to multiply the quota. */
     extraApps: z.array(AppCredsSchema).optional(),
     maxQueueDepth: z.number().int().positive().optional(),
+    jitRunners: z.boolean().optional(),
+    runnerGroupId: z.number().int().positive().optional(),
+    labelMatching: z.enum(['any', 'strict']).optional(),
+    ignoreLabels: z.array(z.string()).optional(),
     rateLimitMax: z.number().int().positive().optional(),
     rateLimitWindow: z.string().optional(),
     drainTimeoutMs: z.number().int().positive().optional(),
@@ -81,6 +85,7 @@ const ConfigSchema = z.object({
     dnsServers: z.array(z.string().min(1)).optional(),
     guestEnv: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).optional(),
     images: z.array(RootfsImageSchema).optional(),
+    runnerIdleTimeoutSec: z.number().int().nonnegative().optional(),
     dispatchTimeoutMs: z.number().int().positive().optional(),
     jobTimeoutMs: z.number().int().positive().optional(),
     s3Cache: z.object({
@@ -103,6 +108,7 @@ const ConfigSchema = z.object({
   autoscaler: z.object({
     enabled: z.boolean().optional(),
     evaluationIntervalSec: z.number().positive().optional(),
+    maxScaleUpJobs: z.number().int().positive().optional(),
     fleets: z.array(TierFleetSchema).optional(),
   }).strict().optional(),
   gpuAmis: z.array(z.object({ name: z.string(), amiId: z.string(), region: z.string() }).passthrough()).optional(),
@@ -127,7 +133,27 @@ export interface BurstGridConfig {
     runnerScope?: 'repo' | 'org';
     /** More GitHub Apps for the default pool; API calls spread across them. */
     extraApps?: AppCreds[];
+    /** Queued jobs above which webhooks are refused; the reconciler picks refused jobs up later. Default: 20_000. */
     maxQueueDepth?: number;
+    /**
+     * Give each VM a ready-made single-use runner config so it skips registration. Costs one GitHub API call
+     * per job; jobs beyond what your Apps can afford register with a token as before. Needs VM images built
+     * with the current scripts/vm-init.sh. Default: false.
+     */
+    jitRunners?: boolean;
+    /** Runner group for just-in-time runners. Default: 1, GitHub's default group. */
+    runnerGroupId?: number;
+    /**
+     * How custom `runs-on` labels are matched. 'any' (default): a label only pins a job when a worker or
+     * fleet lists it in its capabilities. 'strict': every label must be listed. Arch, OS, GPU and docker
+     * labels must always match.
+     */
+    labelMatching?: 'any' | 'strict';
+    /**
+     * Jobs with a matching label belong to other runners and are skipped, unless they also name `self-hosted`
+     * or a `burstgrid:` label. A trailing * is a wildcard. Default: ubuntu-*, windows-*, macos-*. [] = take every job.
+     */
+    ignoreLabels?: string[];
     rateLimitMax?: number;
     rateLimitWindow?: string;
     /** Max ms to wait for in-flight jobs to finish during graceful shutdown. Default: 300_000 (5 min). */
@@ -161,6 +187,8 @@ export interface BurstGridConfig {
     /** Extra environment variables for job code in every VM, e.g. NIX_CONFIG or a cache endpoint. Visible to jobs: no secrets. */
     guestEnv?: Record<string, string>;
     images?: RootfsImage[];
+    /** Stop a VM whose runner gets no job for this long, e.g. because the job was cancelled. 0 = never. Default: 600. */
+    runnerIdleTimeoutSec?: number;
     /** Ms after dispatch before a job that never reports running is marked failed. Default: 60_000. */
     dispatchTimeoutMs?: number;
     /** Ms after running before a job that never completes is marked failed. Default: 3_600_000 (1h). */
@@ -182,6 +210,8 @@ export interface BurstGridConfig {
   autoscaler?: {
     enabled?: boolean;
     evaluationIntervalSec?: number;
+    /** Queued jobs one scale-up pass plans for; bounds how fast a runaway workflow can launch hosts. Default: 500. */
+    maxScaleUpJobs?: number;
     fleets?: TierFleet[];
   };
   gpuAmis?: GpuAmiProfile[];
@@ -244,6 +274,13 @@ export function loadConfig(configPath?: string): BurstGridConfig {
  *   BURSTGRID_DYNAMODB_REGION    → backends.dynamodb.region
  *   BURSTGRID_AUTOSCALER         → autoscaler.enabled  (true|false|1|0)
  *   BURSTGRID_RUNNER_SCOPE       → scheduler.runnerScope (repo|org)
+ *   BURSTGRID_EXTRA_APPS         → scheduler.extraApps (JSON list)
+ *   BURSTGRID_JIT_RUNNERS        → scheduler.jitRunners (true|false)
+ *   BURSTGRID_RUNNER_GROUP_ID    → scheduler.runnerGroupId
+ *   BURSTGRID_LABEL_MATCHING     → scheduler.labelMatching (any|strict)
+ *   BURSTGRID_IGNORE_LABELS      → scheduler.ignoreLabels (comma-separated; empty = take every job)
+ *   BURSTGRID_MAX_SCALE_UP_JOBS  → autoscaler.maxScaleUpJobs
+ *   BURSTGRID_RUNNER_IDLE_TIMEOUT_SEC → worker.runnerIdleTimeoutSec
  *   BURSTGRID_REGISTRY_MIRROR    → worker.registryMirror
  *   BURSTGRID_DNS_SERVERS        → worker.dnsServers (comma-separated)
  *   BURSTGRID_GUEST_ENV          → worker.guestEnv (JSON object)
@@ -270,6 +307,30 @@ export function mergeEnvOverrides(cfg: BurstGridConfig): BurstGridConfig {
   }
   if (e.BURSTGRID_RUNNER_SCOPE === 'repo' || e.BURSTGRID_RUNNER_SCOPE === 'org') {
     cfg.scheduler = { ...cfg.scheduler, runnerScope: e.BURSTGRID_RUNNER_SCOPE };
+  }
+  if (e.BURSTGRID_EXTRA_APPS) {
+    cfg.scheduler = { ...cfg.scheduler, extraApps: z.array(AppCredsSchema).parse(JSON.parse(e.BURSTGRID_EXTRA_APPS)) };
+  }
+  if (e.BURSTGRID_JIT_RUNNERS !== undefined) {
+    cfg.scheduler = { ...cfg.scheduler, jitRunners: e.BURSTGRID_JIT_RUNNERS === 'true' || e.BURSTGRID_JIT_RUNNERS === '1' };
+  }
+  if (e.BURSTGRID_RUNNER_GROUP_ID) {
+    const id = parseInt(e.BURSTGRID_RUNNER_GROUP_ID, 10);
+    if (id > 0) cfg.scheduler = { ...cfg.scheduler, runnerGroupId: id };
+  }
+  if (e.BURSTGRID_LABEL_MATCHING === 'any' || e.BURSTGRID_LABEL_MATCHING === 'strict') {
+    cfg.scheduler = { ...cfg.scheduler, labelMatching: e.BURSTGRID_LABEL_MATCHING };
+  }
+  if (e.BURSTGRID_IGNORE_LABELS !== undefined) {
+    cfg.scheduler = { ...cfg.scheduler, ignoreLabels: e.BURSTGRID_IGNORE_LABELS.split(',').map(s => s.trim()).filter(Boolean) };
+  }
+  if (e.BURSTGRID_MAX_SCALE_UP_JOBS) {
+    const jobs = parseInt(e.BURSTGRID_MAX_SCALE_UP_JOBS, 10);
+    if (jobs > 0) cfg.autoscaler = { ...cfg.autoscaler, maxScaleUpJobs: jobs };
+  }
+  if (e.BURSTGRID_RUNNER_IDLE_TIMEOUT_SEC) {
+    const sec = parseInt(e.BURSTGRID_RUNNER_IDLE_TIMEOUT_SEC, 10);
+    if (sec >= 0) cfg.worker = { ...cfg.worker, runnerIdleTimeoutSec: sec };
   }
   if (e.BURSTGRID_AUTOSCALER !== undefined) {
     cfg.autoscaler = { ...cfg.autoscaler, enabled: e.BURSTGRID_AUTOSCALER === 'true' || e.BURSTGRID_AUTOSCALER === '1' };

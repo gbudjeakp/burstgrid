@@ -41,6 +41,7 @@ variable "fleets" {
     instance_type      = string
     slots_per_worker   = number
     max_workers        = optional(number)
+    warm_free_slots    = optional(number)
     scale_up_threshold = optional(number, 1)
     capacity_type      = optional(string, "spot")
     arch               = optional(string, "arm64")

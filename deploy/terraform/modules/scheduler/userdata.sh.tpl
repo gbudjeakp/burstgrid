@@ -86,18 +86,34 @@ cat > "$WORKDIR/.env" << 'ENVEOF'
 BURSTGRID_PORT=8080
 BURSTGRID_ADDR=0.0.0.0
 AWS_REGION=${aws_region}
-BURSTGRID_WEBHOOK_SECRET=$WEBHOOK_SECRET
-BURSTGRID_WORKER_TOKEN=$WORKER_TOKEN
 BURSTGRID_SPOT_QUEUE_URL=${spot_queue_url}
 BURSTGRID_FLEETS=${burstgrid_fleets}
-GITHUB_TOKEN=$GITHUB_TOKEN_VALUE
 GITHUB_APP_ID=${github_app_id}
-GITHUB_PRIVATE_KEY=$GITHUB_APP_PRIVATE_KEY
+%{ if redis_url != "" ~}
+BURSTGRID_REDIS_URL=${redis_url}
+%{ endif ~}
+%{ if length(extra_app_ids) > 0 ~}
+BURSTGRID_EXTRA_APPS=${jsonencode([for id in extra_app_ids : { appId = id, privateKeyEnv = "GITHUB_APP_${id}_KEY" }])}
+%{ endif ~}
+%{ for k, v in extra_environment ~}
+${k}=${v}
+%{ endfor ~}
 %{ if otel_collector_enabled ~}
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 %{ endif ~}
 ENVEOF
 chmod 600 "$WORKDIR/.env"
+# The heredoc above is quoted, so shell variables are added here. Single quotes keep systemd from
+# eating the backslashes in the private keys.
+add_env() { [ -z "$2" ] || printf "%s='%s'\n" "$1" "$2" >> "$WORKDIR/.env"; }
+add_env BURSTGRID_WEBHOOK_SECRET "$WEBHOOK_SECRET"
+add_env BURSTGRID_WORKER_TOKEN "$WORKER_TOKEN"
+add_env GITHUB_TOKEN "$GITHUB_TOKEN_VALUE"
+add_env GITHUB_PRIVATE_KEY "$GITHUB_APP_PRIVATE_KEY"
+%{ for id in extra_app_ids ~}
+EXTRA_KEY=$(secret '${github_app_key_ssm_parameter}-${id}')
+add_env GITHUB_APP_${id}_KEY "$${EXTRA_KEY//$'\n'/\\n}"
+%{ endfor ~}
 
 # ── Systemd service ───────────────────────────────────────────────────────────
 cat > /etc/systemd/system/burstgrid-scheduler.service << 'SVCEOF'

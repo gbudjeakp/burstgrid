@@ -75,6 +75,8 @@ export interface SlotConfig {
   sshPublicKey?: string;
   /** Worker host ID — tags shipped microVM console log lines so they're findable per-worker in Grafana. */
   workerId?: string;
+  /** See AgentConfig.runnerIdleTimeoutMs (firecracker mode). */
+  runnerIdleTimeoutMs?: number;
 }
 
 export class Slot {
@@ -84,7 +86,7 @@ export class Slot {
 
   constructor(private readonly cfg: SlotConfig) {}
 
-  async start(runnerToken: string, labels: string[]): Promise<void> {
+  async start(runnerToken: string, labels: string[], jitConfig?: string): Promise<void> {
     try {
     // simulate: sleep VM_BOOT_TARGET_MS so callers experience realistic boot latency
     if (this.cfg.mode === 'simulate') { await sleep(VM_BOOT_TARGET_MS); return; }
@@ -102,6 +104,7 @@ export class Slot {
         memoryMiB,
         vcpus,
         runnerToken,
+        jitConfig,
         runnerLabels: labels.join(','),
         registryMirror: this.cfg.registryMirror,
         dnsServers: this.cfg.dnsServers,
@@ -117,6 +120,7 @@ export class Slot {
         slotIndex: this.cfg.slotIndex ?? 0,
         useJailer: this.cfg.useJailer,
         sshPublicKey: this.cfg.sshPublicKey,
+        runnerIdleTimeoutMs: this.cfg.runnerIdleTimeoutMs,
       };
 
       if (this.cfg.snapshotPool) {

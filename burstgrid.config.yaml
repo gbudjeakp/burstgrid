@@ -12,8 +12,12 @@ scheduler:
   # extraApps:
   #   - { appId: 222222, privateKeyEnv: GITHUB_APP_2_KEY }
   #   - { appId: 333333, privateKeyEnv: GITHUB_APP_3_KEY }
-  maxQueueDepth: 500        # 503 returned above this; GitHub retries for 72 h
-  rateLimitMax: 1000        # max webhook requests per window
+  maxQueueDepth: 20000      # webhooks refused above this; GitHub does not retry, the reconciler picks them up
+  # jitRunners: false       # true: VMs skip runner registration. One GitHub API call per job; rebuild VM images first
+  # runnerGroupId: 1        # runner group for jitRunners
+  # labelMatching: any      # any: custom runs-on labels run anywhere unless a fleet/worker lists them; strict: all must be listed
+  # ignoreLabels: ["ubuntu-*", "windows-*", "macos-*"]  # jobs for other runners; [] = take every job
+  rateLimitMax: 1000        # max unauthenticated requests per window and IP (workers and webhooks are exempt)
   rateLimitWindow: "1 minute"
   maxPackUtilization: 0.7   # lower = spread jobs across more workers; higher = cheaper bin-packing
   maxActiveJobsPerWorker: 8 # caps spot interruption blast radius per host, even if slots remain
@@ -30,6 +34,7 @@ scheduler:
 autoscaler:
   enabled: true             # set to false to disable all EC2 auto-scaling
   evaluationIntervalSec: 30 # how often to check queue depth vs. capacity
+  maxScaleUpJobs: 500       # queued jobs one pass plans for; limits runaway spend. Raise for high volume
 
   fleets:
     # Each fleet maps a job size label to an EC2 launch template + subnet set.
@@ -178,8 +183,7 @@ autoscaler:
 #     region: us-west-2
 
 backends:
-  # Redis (ElastiCache) — enables job queue durability and worker registry persistence.
-  # If set, the queue survives scheduler restarts and workers are tracked in Redis.
+  # Redis (ElastiCache) — shared, durable job queue. Required to run more than one scheduler.
   # Env: BURSTGRID_REDIS_URL
   # redis:
   #   url: redis://your-elasticache.abc123.cache.amazonaws.com:6379

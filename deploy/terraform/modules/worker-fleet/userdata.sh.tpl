@@ -19,11 +19,15 @@ REGION="${aws_region}"
 echo "[bootstrap] instance=$INSTANCE_ID az=$AZ region=$REGION"
 
 # ── Base packages ─────────────────────────────────────────────────────────────
+# Baked AMIs already have these; installing takes most of the boot on a stock AMI.
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y --no-install-recommends \
-  curl ca-certificates unzip git jq build-essential libssl-dev \
-  iproute2 iptables
+have() { command -v "$@" >/dev/null; }
+if ! { have curl && have unzip && have git && have jq && have gcc && have iptables; }; then
+  apt-get update -y
+  apt-get install -y --no-install-recommends \
+    curl ca-certificates unzip git jq build-essential libssl-dev \
+    iproute2 iptables
+fi
 
 # ── Architecture detection ───────────────────────────────────────────────────
 ARCH=$(uname -m)                          # aarch64 or x86_64
@@ -33,16 +37,53 @@ LABEL_ARCH=$([ "$ARCH" = "aarch64" ] && echo "arm64" || echo "x86_64")
 echo "[bootstrap] arch=$ARCH runner_arch=$RUNNER_ARCH"
 
 # ── AWS CLI v2 (install early so S3 is available for all subsequent downloads) ─
-if [[ "$ARCH" == "aarch64" ]]; then
-  CLI_URL="https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip"
-else
-  CLI_URL="https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"
-fi
-curl -fsSL "$CLI_URL" -o /tmp/awscliv2.zip
-unzip -q /tmp/awscliv2.zip -d /tmp/awscliv2
-/tmp/awscliv2/aws/install
-rm -rf /tmp/awscliv2 /tmp/awscliv2.zip
 AWS=/usr/local/bin/aws
+if [ ! -x $AWS ]; then
+  curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-$ARCH.zip" -o /tmp/awscliv2.zip
+  unzip -q /tmp/awscliv2.zip -d /tmp/awscliv2
+  /tmp/awscliv2/aws/install
+  rm -rf /tmp/awscliv2 /tmp/awscliv2.zip
+fi
+
+# ── VM kernel + images, fetched while the rest of this script runs ────────────
+mkdir -p /var/lib/burstgrid/images
+BAKED_VERSIONS=/var/lib/burstgrid/.baked-versions
+
+# fetch NAME DEST KEY...: downloads the first S3 key that exists, unless the AMI already holds
+# that exact object. Checking costs one metadata call, not a download.
+fetch() {
+  local name="$1" dest="$2" key etag tmp
+  shift 2
+  for key in "$@"; do
+    etag=$($AWS s3api head-object --bucket "$BUCKET" --key "$key" --region "$REGION" --query ETag --output text 2>/dev/null | tr -d '"') || continue
+    if [ -f "$dest" ] && [ -f "$BAKED_VERSIONS" ] && grep -qxF "$name=$etag" "$BAKED_VERSIONS"; then
+      echo "[bootstrap] $name: baked copy is current"
+      return 0
+    fi
+    tmp="$dest.download"
+    $AWS s3 cp "s3://$BUCKET/$key" "$tmp" --region "$REGION" --only-show-errors || return 1
+    if [[ "$key" == *.gz ]]; then
+      # conv=sparse: images are mostly empty; leaving holes writes a fraction of the bytes
+      gunzip -c "$tmp" | dd of="$dest" bs=1M iflag=fullblock conv=sparse status=none || return 1
+      rm "$tmp"
+    else
+      mv "$tmp" "$dest"
+    fi
+    echo "[bootstrap] $name: downloaded $key"
+    return 0
+  done
+  echo "[bootstrap] $name: not found in s3://$BUCKET"
+  return 1
+}
+
+fetch vmlinux /var/lib/burstgrid/vmlinux "vmlinux-$FC_ARCH" vmlinux &
+VMLINUX_PID=$!
+fetch rootfs /var/lib/burstgrid/rootfs.img \
+  "rootfs-$LABEL_ARCH.img.gz" rootfs.img.gz "rootfs-$LABEL_ARCH.img" rootfs.img &
+ROOTFS_PID=$!
+# Optional: skipped if not uploaded
+fetch ubuntu-docker /var/lib/burstgrid/images/ubuntu-docker.img "rootfs-$LABEL_ARCH-ubuntu-docker.img.gz" &
+IMAGE_PID=$!
 
 # Fetch shared worker authentication only after the IAM instance profile is
 # available. This avoids preserving it in EC2 launch-template user data.
@@ -82,18 +123,23 @@ iptables -A FORWARD -o tap+ -i eth0 -m state --state RELATED,ESTABLISHED -j ACCE
 # ── Tag self with role (enables self-terminate IAM condition) ─────────────────
 $AWS ec2 create-tags --region "$REGION" \
   --resources "$INSTANCE_ID" \
-  --tags "Key=burstgrid:role,Value=runner" || true
+  --tags "Key=burstgrid:role,Value=runner" &
 
 # ── Node.js 24 ────────────────────────────────────────────────────────────────
-curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
-apt-get install -y nodejs
+if [ ! -x /usr/bin/node ] || [ "$(/usr/bin/node -p 'process.versions.node.split(".")[0]')" -lt 24 ]; then
+  curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+  apt-get install -y nodejs
+fi
 
-# ── GitHub Actions runner (arch-aware) ───────────────────────────────────────
+%{ if lookup(extra_environment, "BURSTGRID_MODE", "firecracker") == "process" ~}
+# ── GitHub Actions runner on the host (process mode only; VM images have their own) ─
 mkdir -p /opt/actions-runner && cd /opt/actions-runner
+if [ ! -x ./run.sh ]; then
 curl -fsSLO \
   "https://github.com/actions/runner/releases/download/v$${RUNNER_VERSION}/actions-runner-linux-$${RUNNER_ARCH}-$${RUNNER_VERSION}.tar.gz"
 tar xzf "actions-runner-linux-$${RUNNER_ARCH}-$${RUNNER_VERSION}.tar.gz"
 ./bin/installdependencies.sh
+fi
 
 # Called by the worker-agent slot; RUNNER_LABELS from job assignment, arch appended dynamically
 cat > /opt/actions-runner/burstgrid-run.sh << RUNSCRIPT
@@ -112,11 +158,11 @@ RUNSCRIPT
 chmod +x /opt/actions-runner/burstgrid-run.sh
 
 # Create per-slot runner directories using hard links (no extra disk space)
-for i in $(seq 0 $(($${slots_per_worker} - 1))); do
+for i in $(seq 0 ${slots_per_worker - 1}); do
   cp -al /opt/actions-runner /opt/actions-runner-$i
   rm -f /opt/actions-runner-$i/.runner /opt/actions-runner-$i/.credentials /opt/actions-runner-$i/.env
-  cp /opt/actions-runner/burstgrid-run.sh /opt/actions-runner-$i/burstgrid-run.sh
 done
+%{ endif ~}
 
 # ── BurstGrid worker-agent ────────────────────────────────────────────────────
 mkdir -p /opt/burstgrid
@@ -151,67 +197,10 @@ WantedBy=multi-user.target
 OTELUNIT
 %{ endif ~}
 
-# ── VM kernel + rootfs (skip download only if the baked AMI copy still matches S3) ─
-mkdir -p /var/lib/burstgrid
-BAKED_VERSIONS=/var/lib/burstgrid/.baked-versions
-
-# Cheap metadata-only call — no object body downloaded — so drift checks don't
-# cost anywhere near what re-downloading rootfs.img would.
-s3_etag() {
-  $AWS s3api head-object --bucket "$BUCKET" --key "$1" --query ETag --output text 2>/dev/null | tr -d '"'
-}
-baked_etag() {
-  [ -f "$BAKED_VERSIONS" ] && grep "^$1=" "$BAKED_VERSIONS" | cut -d= -f2
-}
-
-VMLINUX_KEY="vmlinux-$${FC_ARCH}"
-$AWS s3 ls "s3://$BUCKET/$VMLINUX_KEY" &>/dev/null || VMLINUX_KEY="vmlinux"
-ROOTFS_KEY="rootfs-$${LABEL_ARCH}.img.gz"
-$AWS s3 ls "s3://$BUCKET/$ROOTFS_KEY" &>/dev/null || ROOTFS_KEY="rootfs.img.gz"
-
-BAKED_FRESH=false
-if [ -f /var/lib/burstgrid/vmlinux ] && [ -f /var/lib/burstgrid/rootfs.img ]; then
-  cur_vmlinux=$(s3_etag "$VMLINUX_KEY")
-  cur_rootfs=$(s3_etag "$ROOTFS_KEY")
-  if [ -n "$cur_vmlinux" ] && [ -n "$cur_rootfs" ] \
-    && [ "$cur_vmlinux" = "$(baked_etag vmlinux)" ] \
-    && [ "$cur_rootfs" = "$(baked_etag rootfs)" ]; then
-    BAKED_FRESH=true
-  fi
-fi
-
-if $BAKED_FRESH; then
-  echo "[bootstrap] baked vmlinux + rootfs.img match current S3 objects, skipping download"
-else
-  echo "[bootstrap] baked artifacts missing or stale vs S3 — downloading current versions"
-  $AWS s3 cp "s3://$BUCKET/vmlinux-$${FC_ARCH}" /var/lib/burstgrid/vmlinux 2>/dev/null || \
-    $AWS s3 cp "s3://$BUCKET/vmlinux" /var/lib/burstgrid/vmlinux
-  if $AWS s3 ls "s3://$BUCKET/rootfs-$${LABEL_ARCH}.img.gz" &>/dev/null; then
-    $AWS s3 cp "s3://$BUCKET/rootfs-$${LABEL_ARCH}.img.gz" /tmp/rootfs.img.gz
-    gunzip -c /tmp/rootfs.img.gz > /var/lib/burstgrid/rootfs.img
-    rm /tmp/rootfs.img.gz
-  elif $AWS s3 ls "s3://$BUCKET/rootfs.img.gz" &>/dev/null; then
-    $AWS s3 cp "s3://$BUCKET/rootfs.img.gz" /tmp/rootfs.img.gz
-    gunzip -c /tmp/rootfs.img.gz > /var/lib/burstgrid/rootfs.img
-    rm /tmp/rootfs.img.gz
-  else
-    $AWS s3 cp "s3://$BUCKET/rootfs-$${LABEL_ARCH}.img" /var/lib/burstgrid/rootfs.img 2>/dev/null || \
-      $AWS s3 cp "s3://$BUCKET/rootfs.img" /var/lib/burstgrid/rootfs.img
-  fi
-fi
-
-# ── Per-image rootfs catalog (optional; skipped if image not yet in S3) ───────
-IMAGE_DIR=/var/lib/burstgrid/images
-mkdir -p "$IMAGE_DIR"
-for IMG_NAME in ubuntu-docker; do
-  S3_KEY="rootfs-$${LABEL_ARCH}-$${IMG_NAME}.img.gz"
-  if $AWS s3 ls "s3://$BUCKET/$${S3_KEY}" &>/dev/null; then
-    $AWS s3 cp "s3://$BUCKET/$${S3_KEY}" /tmp/img.gz
-    gunzip -c /tmp/img.gz > "$IMAGE_DIR/$${IMG_NAME}.img"
-    rm /tmp/img.gz
-    echo "[bootstrap] downloaded image: $${IMG_NAME}"
-  fi
-done
+# ── Wait for the kernel and images ────────────────────────────────────────────
+wait $VMLINUX_PID
+wait $ROOTFS_PID
+wait $IMAGE_PID || echo "[bootstrap] continuing without the ubuntu-docker image"
 
 # ── Operator-supplied bootstrap (worker_extra_user_data) ──────────────────────
 ${extra_user_data}

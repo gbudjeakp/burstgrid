@@ -65,6 +65,8 @@ export const ENV_CATALOG: EnvVar[] = [
   { name: 'BURSTGRID_RUNNER_IDLE_TIMEOUT_SEC', scope: 'worker', default: '600', description: 'Stop a VM whose runner gets no job for this long, e.g. after a cancelled job. 0 = never.' },
   { name: 'BURSTGRID_HEALTH_HOST', scope: 'worker', default: '127.0.0.1', description: 'Worker health server bind address.' },
   { name: 'BURSTGRID_HEALTH_PORT', scope: 'worker', default: '9090', description: 'Worker health server port.' },
+  { name: 'BURSTGRID_SSH_PUBLIC_KEY', scope: 'worker', description: 'SSH public key let into the VMs of burstgrid:debug jobs, alongside the triggering GitHub user\'s keys.' },
+  { name: 'BURSTGRID_SSH_ALL_JOBS', scope: 'worker', default: 'false', description: 'true|false: let BURSTGRID_SSH_PUBLIC_KEY into every VM, not only burstgrid:debug jobs.' },
   { name: 'BURSTGRID_INSECURE_DEV', scope: 'both', default: 'false', description: 'Local development only: allows unsigned webhooks, unauthenticated workers and job injection. Ignored when NODE_ENV=production.' },
   { name: 'BURSTGRID_CONFIG', scope: 'both', default: './burstgrid.config.yaml', description: 'Path to the YAML config.' },
   { name: 'BURSTGRID_ENV_FILE', scope: 'both', default: './.env', description: 'Dotenv file loaded at startup (real environment variables win).' },

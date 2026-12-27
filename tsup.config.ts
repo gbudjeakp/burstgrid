@@ -15,6 +15,7 @@ export default defineConfig({
     up: 'bin/up.ts',
     env: 'bin/env.ts',
     migrate: 'bin/migrate.ts',
+    ssh: 'bin/ssh.ts',
   },
   format: ['esm'],
   platform: 'node',

@@ -75,7 +75,10 @@ export interface SlotConfig {
   /** Run Firecracker through jailer (chroot + dropped-privilege uid/gid). Default: false, opt in once jailer is set up on the host. */
   useJailer?: boolean;
   /** SSH public key injected for debug access; only takes effect if the rootfs image has sshd installed. */
+  /** authorized_keys for the VM (newline-separated); unset = no SSH. */
   sshPublicKey?: string;
+  /** `<instance-id>,<region>,<job-id>`, for the guest's connect instructions. */
+  debugTarget?: string;
   /** Worker host ID — tags shipped microVM console log lines so they're findable per-worker in Grafana. */
   workerId?: string;
   /** See AgentConfig.runnerIdleTimeoutMs (firecracker mode). */
@@ -125,6 +128,7 @@ export class Slot {
         slotIndex: this.cfg.slotIndex ?? 0,
         useJailer: this.cfg.useJailer,
         sshPublicKey: this.cfg.sshPublicKey,
+        debugTarget: this.cfg.debugTarget,
         runnerIdleTimeoutMs: this.cfg.runnerIdleTimeoutMs,
       };
 
@@ -139,7 +143,8 @@ export class Slot {
         await this.vm.boot();
       }
       if (this.cfg.sshPublicKey) {
-        logEvent('slot', 'info', `job ${this.cfg.jobId} debug SSH: ssh root@${this.vm.guestAddress} (from the worker host)`);
+        const [instance, region] = (this.cfg.debugTarget ?? '').split(',');
+        logEvent('slot', 'info', `job ${this.cfg.jobId} debug SSH: ${instance ? `burstgrid ssh ${instance} ${this.vm.guestAddress} --region ${region}, or ` : ''}ssh root@${this.vm.guestAddress} from the worker host`);
       }
       return;
     }

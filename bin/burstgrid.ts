@@ -19,6 +19,7 @@ Commands:
   doctor    Preflight hardening, observability, and spot blast-radius checks
   init      Scaffold burstgrid.config.yaml from live AWS resources
   validate  Parse and validate an existing burstgrid.config.yaml
+  ssh       SSH into a burstgrid:debug job's VM (through SSM; no open ports)
   migrate   Point workflows on ubuntu-latest (and other hosted Linux images) at BurstGrid
 
 Run \`burstgrid <command> --help\` for command-specific options.
@@ -68,6 +69,9 @@ switch (cmd) {
     break;
   case 'init':
     await import(path.join(__dirname, `init${ext}`));
+    break;
+  case 'ssh':
+    await import(path.join(__dirname, `ssh${ext}`));
     break;
   case 'migrate':
     await import(path.join(__dirname, `migrate${ext}`));

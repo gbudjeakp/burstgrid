@@ -106,6 +106,19 @@ describe('POST /webhook/github', () => {
     expect(queue.depth).toBe(1);
   });
 
+  it('lets the user who triggered a burstgrid:debug job SSH in', async () => {
+    const { app, queue } = buildApp();
+    const payload = workflowJobPayload('queued');
+    payload.workflow_job.labels.push('burstgrid:debug');
+    const body = JSON.stringify({ ...payload, sender: { login: 'octocat' } });
+    const res = await app.inject({
+      method: 'POST', url: '/webhook/github', payload: body,
+      headers: { 'x-github-event': 'workflow_job', 'x-hub-signature-256': sign(body), 'content-type': 'application/json' },
+    });
+    expect(res.statusCode).toBe(202);
+    expect(queue.dequeue()?.debugUser).toBe('octocat');
+  });
+
   it('returns 401 for an invalid signature', async () => {
     const { app } = buildApp();
     const body = JSON.stringify(workflowJobPayload('queued'));

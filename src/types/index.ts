@@ -35,6 +35,8 @@ export interface Job {
   githubJobId?: number;
   /** VM size chosen by the scheduler (burstgrid:size=auto). Unset = the size the labels ask for. */
   size?: { vcpus: number; memoryMiB: number };
+  /** GitHub user let into the VM over SSH (burstgrid:debug); '' = only the worker's own key. */
+  debugUser?: string;
 }
 
 export interface WorkerRegistration {
@@ -79,6 +81,8 @@ export interface JobAssignment {
   tier: ExecutionTier;
   vcpus: number;
   memoryMiB: number;
+  /** Set for burstgrid:debug jobs: the GitHub user whose public keys may SSH in ('' = the worker's key only). */
+  debugUser?: string;
   /** Ready-made single-use runner config; when set the VM skips registration. runnerToken remains as the fallback. */
   jitConfig?: string;
   /** Extra env vars from the GpuAmiProfile, forwarded to the runner process. */

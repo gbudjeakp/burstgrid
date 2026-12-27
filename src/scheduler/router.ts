@@ -8,6 +8,7 @@ import type { IJobHistoryBackend } from '../backends/types.js';
 import type { ClaimRequest, RedisQueueBackend } from '../backends/redis.js';
 import type { JobMetaCache } from './job-meta-cache.js';
 import { orderForPacking } from './packing.js';
+import { debugUser } from './labels.js';
 
 const STALE_JOB_WARN_MS = 10 * 60 * 1_000;
 /** Above this backlog, a burst of new jobs shares one dispatch pass instead of triggering one each. */
@@ -319,6 +320,7 @@ export class Router {
           vcpus,
           memoryMiB,
           registryMirror: mirrorLabel?.slice('extras=docker-mirror='.length),
+          debugUser: job.debugUser ?? debugUser(job.labels),
         },
       });
     }

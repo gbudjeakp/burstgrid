@@ -40,9 +40,10 @@ const {
   // Run Firecracker through jailer (chroot + dropped-privilege uid/gid). Requires the
   // jailer binary + a writable chroot base dir on the host. Default: false.
   BURSTGRID_USE_JAILER,
-  // SSH public key injected into every VM for debug access; requires sshd in the rootfs image.
-  // No host port is opened — the guest is only reachable from this worker host itself.
+  // SSH key let into burstgrid:debug jobs' VMs (every VM with BURSTGRID_SSH_ALL_JOBS=true). No host port
+  // is opened: the guest is only reachable from this worker host itself.
   BURSTGRID_SSH_PUBLIC_KEY,
+  BURSTGRID_SSH_ALL_JOBS,
 } = process.env;
 
 const cpuCount = os.cpus().length;
@@ -102,6 +103,7 @@ const agent = new WorkerAgent({
   workerToken: BURSTGRID_WORKER_TOKEN,
   useJailer: BURSTGRID_USE_JAILER === 'true',
   sshPublicKey: BURSTGRID_SSH_PUBLIC_KEY,
+  sshAllJobs: BURSTGRID_SSH_ALL_JOBS === 'true',
   runnerIdleTimeoutMs: (cfg.worker?.runnerIdleTimeoutSec ?? 600) * 1_000,
 });
 

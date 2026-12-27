@@ -2,6 +2,7 @@ import type { JobAssignment, JobStatus, JobUsage, WorkerHeartbeat, WorkerRegistr
 import { JobStatus as Status } from '../types/index.js';
 import { Slot, type SlotMode } from './slot.js';
 import { CacheServer } from './cache-server.js';
+import { debugKeys, debugTarget } from './debug.js';
 import { CredentialsServer, CREDENTIALS_HOST, CREDENTIALS_PATH } from './credentials-server.js';
 import { SnapshotPool } from './snapshot-pool.js';
 import { recordJobDuration, logEvent } from '../telemetry/index.js';
@@ -50,6 +51,8 @@ export interface AgentConfig {
   useJailer?: boolean;
   /** SSH public key injected for debug access into every VM this worker boots; requires sshd in the rootfs image. */
   sshPublicKey?: string;
+  /** Let sshPublicKey into every VM, not only burstgrid:debug jobs. */
+  sshAllJobs?: boolean;
   /** Shut a VM down if GitHub gives its runner no job for this long, e.g. the job was cancelled. 0 = never. */
   runnerIdleTimeoutMs?: number;
 }
@@ -61,6 +64,7 @@ export class WorkerAgent {
   private registered = false;
   private streamConnected = false;
   private cacheServer: CacheServer | null = null;
+  private ec2InstanceId: string | undefined;
   private credentialsServer: CredentialsServer | null = null;
   private snapshotPool: SnapshotPool | null = null;
   // Each index maps to an isolated runner directory; pop on acquire, push on release.
@@ -123,7 +127,7 @@ export class WorkerAgent {
     const reg: WorkerRegistration = {
       workerId: this.cfg.workerId,
       instanceId: this.cfg.workerId,
-      ec2InstanceId: await imdsGet('instance-id'),
+      ec2InstanceId: this.ec2InstanceId = await imdsGet('instance-id'),
       fleet: this.cfg.fleet,
       region: process.env.AWS_REGION ?? 'us-east-1',
       availabilityZone: process.env.AWS_AZ ?? '',
@@ -218,6 +222,7 @@ export class WorkerAgent {
     this.usedVcpus += job.vcpus;
     this.usedMemoryMiB += job.memoryMiB;
     const slotIndex = this.freeSlotIndices.pop() ?? 0;
+    const sshKeys = await debugKeys({ debugUser: job.debugUser, workerKey: this.cfg.sshPublicKey, allJobs: this.cfg.sshAllJobs });
     const slot = new Slot({
       jobId: job.jobId,
       vcpus: job.vcpus,
@@ -243,7 +248,8 @@ export class WorkerAgent {
       runnerUrl: job.runnerUrl,
       slotIndex,
       useJailer: this.cfg.useJailer,
-      sshPublicKey: this.cfg.sshPublicKey,
+      sshPublicKey: sshKeys,
+      debugTarget: sshKeys ? debugTarget(this.ec2InstanceId, process.env.AWS_REGION ?? 'us-east-1', job.jobId) : undefined,
       runnerIdleTimeoutMs: this.cfg.runnerIdleTimeoutMs,
     });
 

@@ -48,6 +48,13 @@ if [[ ! -f "$WORK_DIR/rootfs/sbin/burstgrid-init" ]]; then
   install -Dm755 "$(dirname "$0")/vm-init.sh" "$WORK_DIR/rootfs/sbin/burstgrid-init"
 fi
 
+# SSH debugging commands (burstgrid:debug jobs): always the current version.
+install -Dm755 "$(dirname "$0")/burstgrid-debug.sh" "$WORK_DIR/rootfs/usr/local/bin/burstgrid-debug"
+install -Dm755 "$(dirname "$0")/burstgrid-continue.sh" "$WORK_DIR/rootfs/usr/local/bin/burstgrid-continue"
+if [[ ! -x "$WORK_DIR/rootfs/usr/sbin/sshd" ]]; then
+  echo "[build-rootfs] note: no sshd in this image, so burstgrid:debug jobs can't be reached over SSH (add openssh-server)"
+fi
+
 echo "[build-rootfs] creating ${IMG_SIZE} ext4 image at $OUTPUT..."
 mkdir -p "$(dirname "$OUTPUT")"
 dd if=/dev/zero of="$OUTPUT" bs=1 count=0 seek="$IMG_SIZE" 2>/dev/null

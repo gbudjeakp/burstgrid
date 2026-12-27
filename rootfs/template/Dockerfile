@@ -37,11 +37,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git git-lfs \
     procps \
     libicu-dev libssl-dev \
+    # openssh-server: only started for burstgrid:debug jobs (see vm-init.sh)
+    openssh-server \
     # TODO: add your packages here, e.g.:
     # python3 python3-pip \
     # build-essential \
     # jq unzip zip \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ # Host keys are made fresh in each VM; baked ones would be shared by every VM from this image.
+ && rm -f /etc/ssh/ssh_host_*
 
 # ── 3. (Optional) Docker daemon ───────────────────────────────────────────────
 # Uncomment this block if your jobs use `docker build`, `docker run`, etc.

@@ -80,6 +80,8 @@ export interface VMConfig {
    * the boot args since the kernel cmdline parser splits on spaces.
    */
   sshPublicKey?: string;
+  /** `<instance-id>,<region>,<job-id>`: lets the guest print how to connect. */
+  debugTarget?: string;
   /** Stop the VM if its runner is registered but gets no job for this long. 0 or unset = never. */
   runnerIdleTimeoutMs?: number;
 }
@@ -407,7 +409,7 @@ export class FirecrackerVM {
     // Base64 avoids spaces breaking the kernel cmdline's space-delimited tokenizing
     // (an SSH public key looks like "ssh-ed25519 AAAA... comment").
     const sshArg = !useMmds && this.cfg.sshPublicKey
-      ? ` SSH_PUBKEY_B64=${Buffer.from(this.cfg.sshPublicKey).toString('base64')}`
+      ? ` SSH_PUBKEY_B64=${Buffer.from(this.cmdlineKeys(this.cfg.sshPublicKey)).toString('base64')}${this.cfg.debugTarget ? ` DEBUG_TARGET=${this.cfg.debugTarget}` : ''}`
       : '';
 
     if (useMmds) {
@@ -495,6 +497,23 @@ export class FirecrackerVM {
       .join(',');
   }
 
+  /**
+   * The kernel command line holds about 2 KiB in all, so with cmdline secret delivery only as many keys
+   * fit as stay under 1 KiB (an RSA key alone is ~750 bytes once base64'd). MMDS delivery has no limit.
+   */
+  private cmdlineKeys(keys: string): string {
+    const all = keys.split('\n').filter(Boolean);
+    const kept: string[] = [];
+    for (const key of all) {
+      if (Buffer.byteLength([...kept, key].join('\n')) * 4 / 3 > 1_024) break;
+      kept.push(key);
+    }
+    if (kept.length < all.length) {
+      logEvent('firecracker', 'warn', `kernel command line fits ${kept.length} of ${all.length} SSH keys; use MMDS secret delivery for more`);
+    }
+    return kept.join('\n');
+  }
+
   private mmdsMetadata(runnerToken: string, runnerLabels: string): Record<string, string> {
     return {
       'runner-token': runnerToken,
@@ -513,6 +532,7 @@ export class FirecrackerVM {
       'actions-runtime-token': this.cacheToken(),
       'runner-ephemeral': this.cfg.runnerEphemeral ? '1' : '0',
       'ssh-public-key-b64': this.cfg.sshPublicKey ? Buffer.from(this.cfg.sshPublicKey).toString('base64') : '',
+      'debug-target': this.cfg.sshPublicKey ? this.cfg.debugTarget ?? '' : '',
     };
   }
 

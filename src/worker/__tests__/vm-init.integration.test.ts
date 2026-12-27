@@ -45,6 +45,20 @@ describe('vm-init.sh', () => {
     expect(out.at(-1)).toBe('halt');
   }, 60_000);
 
+  it('starts sshd for a debug job, with a fresh host key and the connect details', async () => {
+    const out = await runInit([
+      "stub $bin/ssh-keygen 'echo \"keygen $*\" >> /out'",
+      "stub $bin/sshd 'echo \"sshd $*\" >> /out'",
+      'printf tok > /meta/runner-token',
+      `printf ${Buffer.from('ssh-ed25519 AAAAkey me').toString('base64')} > /meta/ssh-public-key-b64`,
+      'printf i-0abc,us-west-2,job-1 > /meta/debug-target',
+      "stub $bin/halt 'cat /root/.ssh/authorized_keys /run/burstgrid/debug-target /run/burstgrid/guest-ip >> /out; kill -9 $PPID'",
+    ].join('\n'));
+    expect(out).toContain('keygen -q -t ed25519 -N  -f /etc/ssh/ssh_host_ed25519_key');
+    expect(out.find(l => l.startsWith('sshd'))).toContain('PasswordAuthentication=no');
+    expect(out).toEqual(expect.arrayContaining(['ssh-ed25519 AAAAkey me', 'i-0abc,us-west-2,job-1', '172.16.0.2']));
+  }, 60_000);
+
   it('skips registration when given a just-in-time config', async () => {
     const out = await runInit('printf tok > /meta/runner-token; printf abc123 > /meta/runner-jit-config');
     expect(out.some(l => l.startsWith('config'))).toBe(false);

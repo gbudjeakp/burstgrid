@@ -84,6 +84,46 @@ Size via `burstgrid:size=` (small → 8xlarge) and memory tier via `burstgrid:fa
 
 **Labels are yours to choose.** Any custom label (`my-team`, `nightly`) runs on any suitable host. To pin a label to certain hosts, list it in that fleet's `capabilities` and in its workers' `BURSTGRID_CAPABILITIES`; jobs with it then only run there. Arch, OS, GPU and `docker` labels must always match the host. Set `scheduler.labelMatching: strict` to require every label to be listed. Jobs for GitHub-hosted images (`ubuntu-*`, `windows-*`, `macos-*`) are skipped unless they also name `self-hosted` or a `burstgrid:` label; change the list with `scheduler.ignoreLabels`.
 
+## Debug a job over SSH
+
+Add `burstgrid:debug` to a job's labels and a `burstgrid-debug` step where you want to stop:
+
+```yaml
+jobs:
+  test:
+    runs-on: [self-hosted, linux, burstgrid:size=large, burstgrid:debug]
+    steps:
+      - uses: actions/checkout@v4
+      - run: pnpm test
+      - if: failure()          # or leave this out to always stop
+        run: burstgrid-debug
+```
+
+The step prints the command to connect in the job log and the job summary, then waits:
+
+```bash
+npx burstgrid ssh i-0123456789abcdef0 172.20.0.6 --region us-west-2
+```
+
+You land as root in the job's directory, with its environment. Run `burstgrid-continue` to let the job carry on; it also carries on by itself after 30 minutes with nobody connected (`burstgrid-debug --timeout 2h`). `burstgrid-debug --no-wait` prints the command and carries on, so you can connect while later steps run. The VM is deleted when the job ends.
+
+**Who gets in.** The VM accepts the SSH keys on the GitHub account of whoever triggered the run (or the user named in `burstgrid:debug=<user>`), plus the worker's `BURSTGRID_SSH_PUBLIC_KEY` if set. Other jobs get no SSH at all; `BURSTGRID_SSH_ALL_JOBS=true` lets the worker key into every VM, as before.
+
+**From where.** No port is opened. The VM is reachable only from its worker host, and `burstgrid ssh` gets there with an SSM port forward, so you also need the [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html), the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) and this permission:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "ssm:StartSession",
+  "Resource": [
+    "arn:aws:ec2:*:*:instance/*",
+    "arn:aws:ssm:*::document/AWS-StartPortForwardingSessionToRemoteHost"
+  ]
+}
+```
+
+Already on the worker host? `burstgrid ssh --on-host 172.20.0.6`. The default VM images include `openssh-server`; a custom image needs it too (`burstgrid build` warns when it's missing).
+
 ## Bin packing and capacity planning
 
 Jobs are placed by 2D (vCPU + memory) best-fit, largest first, and a starving large job can reserve a host to drain. The autoscaler simulates that same placement against current and booting hosts, so it launches for fragmentation and memory pressure, not just summed vCPU. Fleets take an `arch` (`arm64` | `x86_64`), ordered `instanceTypes` for spot-capacity fallback, and an `instanceMemoryMiB` for memory-optimised hosts.

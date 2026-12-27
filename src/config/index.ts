@@ -3,7 +3,7 @@ import path from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import type { TierFleet } from '../fleet/autoscaler.js';
-import type { GpuAmiProfile, RootfsImage } from '../types/index.js';
+import { VM_SIZE_NAMES, type GpuAmiProfile, type RootfsImage, type VmSizeName } from '../types/index.js';
 import { loadDotEnv, loadSecretFiles } from './env.js';
 
 // ─── Zod schema (mirrors BurstGridConfig — validates YAML at startup) ─────────
@@ -63,6 +63,14 @@ const ConfigSchema = z.object({
     runnerGroupId: z.number().int().positive().optional(),
     labelMatching: z.enum(['any', 'strict']).optional(),
     ignoreLabels: z.array(z.string()).optional(),
+    autoSize: z.object({
+      default: z.enum(VM_SIZE_NAMES).optional(),
+      max: z.enum(VM_SIZE_NAMES).optional(),
+    }).strict().optional(),
+    runright: z.object({
+      url: z.string().url(),
+      apiKey: z.string().optional(),
+    }).strict().optional(),
     rateLimitMax: z.number().int().positive().optional(),
     rateLimitWindow: z.string().optional(),
     drainTimeoutMs: z.number().int().positive().optional(),
@@ -154,6 +162,10 @@ export interface BurstGridConfig {
      * or a `burstgrid:` label. A trailing * is a wildcard. Default: ubuntu-*, windows-*, macos-*. [] = take every job.
      */
     ignoreLabels?: string[];
+    /** burstgrid:size=auto: size for a job with no history (default large) and the largest it may pick (default 2xlarge). */
+    autoSize?: { default?: VmSizeName; max?: VmSizeName };
+    /** Send each finished job's measured usage to a RunRight Platform server. */
+    runright?: { url: string; apiKey?: string };
     rateLimitMax?: number;
     rateLimitWindow?: string;
     /** Max ms to wait for in-flight jobs to finish during graceful shutdown. Default: 300_000 (5 min). */
@@ -323,6 +335,15 @@ export function mergeEnvOverrides(cfg: BurstGridConfig): BurstGridConfig {
   }
   if (e.BURSTGRID_IGNORE_LABELS !== undefined) {
     cfg.scheduler = { ...cfg.scheduler, ignoreLabels: e.BURSTGRID_IGNORE_LABELS.split(',').map(s => s.trim()).filter(Boolean) };
+  }
+  for (const [name, field] of [['BURSTGRID_AUTO_SIZE_DEFAULT', 'default'], ['BURSTGRID_AUTO_SIZE_MAX', 'max']] as const) {
+    const size = e[name];
+    if (size && (VM_SIZE_NAMES as readonly string[]).includes(size)) {
+      cfg.scheduler = { ...cfg.scheduler, autoSize: { ...cfg.scheduler?.autoSize, [field]: size as VmSizeName } };
+    }
+  }
+  if (e.BURSTGRID_RUNRIGHT_URL) {
+    cfg.scheduler = { ...cfg.scheduler, runright: { url: e.BURSTGRID_RUNRIGHT_URL, apiKey: e.BURSTGRID_RUNRIGHT_API_KEY ?? cfg.scheduler?.runright?.apiKey } };
   }
   if (e.BURSTGRID_MAX_SCALE_UP_JOBS) {
     const jobs = parseInt(e.BURSTGRID_MAX_SCALE_UP_JOBS, 10);

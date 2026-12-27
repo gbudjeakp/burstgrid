@@ -33,6 +33,8 @@ export interface Job {
   runnerUrl?: string;
   /** GitHub Actions job ID — set so we can unmarkProvisioned on runner failure. */
   githubJobId?: number;
+  /** VM size chosen by the scheduler (burstgrid:size=auto). Unset = the size the labels ask for. */
+  size?: { vcpus: number; memoryMiB: number };
 }
 
 export interface WorkerRegistration {
@@ -85,6 +87,9 @@ export interface JobAssignment {
   registryMirror?: string;
 }
 
+export const VM_SIZE_NAMES = ['small', 'medium', 'large', 'xlarge', '2xlarge', '4xlarge', '8xlarge'] as const;
+export type VmSizeName = typeof VM_SIZE_NAMES[number];
+
 export const VM_SIZES: Record<string, { vcpus: number; memoryMiB: number }> = {
   small:    { vcpus: 1,  memoryMiB: 1_024   },
   medium:   { vcpus: 2,  memoryMiB: 2_048   },
@@ -112,6 +117,11 @@ export function vmFamilyFromLabels(labels: string[]): VmFamily {
   return key === 'compute' || key === 'memory' ? key : 'general';
 }
 
+/** The VM size a job runs with: the scheduler's choice, else what its labels ask for. */
+export function jobVmSize(job: Pick<Job, 'labels' | 'size'>): { vcpus: number; memoryMiB: number } {
+  return job.size ?? vmSizeFromLabels(job.labels);
+}
+
 export function vmSizeFromLabels(labels: string[]): { vcpus: number; memoryMiB: number } {
   const tag = labels.find(l => l.toLowerCase().startsWith('burstgrid:size='));
   const key = tag?.slice('burstgrid:size='.length).toLowerCase() ?? 'medium';
@@ -130,6 +140,28 @@ export interface JobUpdate {
   workerId: string;
   status: JobStatus;
   error?: string;
+  /** Measured resource use of the job's VM, sent with the final status. */
+  usage?: JobUsage;
+}
+
+/**
+ * What a job's VM actually used, measured from the host, so job code cannot alter it.
+ * CPU is in vCPUs (1.5 = one and a half cores busy). Memory is what the guest kernel reports
+ * as in use, excluding its file cache, or the VM process's resident memory when the guest
+ * cannot report ('rss', an overestimate: the guest never hands touched pages back).
+ */
+export interface JobUsage {
+  /** VM size the job ran with. */
+  vcpus: number;
+  memoryMiB: number;
+  durationSeconds: number;
+  samples: number;
+  cpuAvg: number;
+  cpuP95: number;
+  cpuPeak: number;
+  memP95MiB: number;
+  memPeakMiB: number;
+  memSource: 'guest' | 'rss';
 }
 
 /** A named rootfs image entry in the worker image catalog (burstgrid.config.yaml). */

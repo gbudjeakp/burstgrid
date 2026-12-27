@@ -14,6 +14,7 @@ export default defineConfig({
     deploy: 'bin/deploy.ts',
     up: 'bin/up.ts',
     env: 'bin/env.ts',
+    migrate: 'bin/migrate.ts',
   },
   format: ['esm'],
   platform: 'node',

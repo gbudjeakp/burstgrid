@@ -6,6 +6,8 @@ import path from 'node:path';
 import { mintCacheToken } from './cache-server.js';
 import { mintCredentialsToken } from './credentials-server.js';
 import { recordVmBootDuration, recordVmResourceUsage, logVmLine, logEvent } from '../telemetry/index.js';
+import type { JobUsage } from '../types/index.js';
+import { UsageTracker } from './usage.js';
 
 /** Performance contract: Firecracker microVMs should boot within this window. */
 export const VM_BOOT_TARGET_MS = 150;
@@ -110,6 +112,7 @@ export class FirecrackerVM {
   private readonly jailed: boolean;
   private readonly chrootDir: string | null;
   private resourceSampleTimer: NodeJS.Timeout | null = null;
+  private usageTracker: UsageTracker | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private gotJob = false;
   private idledOut = false;
@@ -329,8 +332,9 @@ export class FirecrackerVM {
   }
 
   /**
-   * Samples this VM's own Firecracker process from /proc every 15s so an operator can see
-   * per-VM CPU/memory in Grafana, not just the whole-host aggregate from hostmetrics.
+   * Samples this VM every 5s from the host: CPU from the Firecracker process in /proc, memory
+   * from the guest kernel through the balloon device (falling back to the process's resident
+   * memory). Feeds per-VM gauges for Grafana and the job's usage summary.
    */
   private startResourceSampling(): void {
     const pid = this.proc?.pid;
@@ -338,6 +342,8 @@ export class FirecrackerVM {
     const attrs = { jobId: this.cfg.jobId ?? this.cfg.vmId, vmId: this.cfg.vmId, workerId: this.cfg.workerId ?? 'unknown' };
     const CLOCK_TICKS_PER_SEC = 100; // USER_HZ — fixed at 100 on every Linux distro we target
     const PAGE_SIZE_BYTES = 4_096;
+    const tracker = new UsageTracker(this.cfg.vcpus, this.cfg.memoryMiB);
+    this.usageTracker = tracker;
     let lastCpuTicks = 0;
     let lastSampleAt = Date.now();
 
@@ -351,23 +357,42 @@ export class FirecrackerVM {
           const cpuTicks = Number(fields[11]) + Number(fields[12]); // utime + stime
           const now = Date.now();
           const elapsedSec = (now - lastSampleAt) / 1000;
-          const cpuPercent = lastCpuTicks > 0 && elapsedSec > 0
+          const first = lastCpuTicks === 0;
+          const cpuPercent = !first && elapsedSec > 0
             ? ((cpuTicks - lastCpuTicks) / CLOCK_TICKS_PER_SEC / elapsedSec) * 100
             : 0;
           lastCpuTicks = cpuTicks;
           lastSampleAt = now;
 
           const statm = await fs.readFile(`/proc/${pid}/statm`, 'utf-8');
-          const rssPages = Number(statm.trim().split(' ')[1]);
+          const rssBytes = Number(statm.trim().split(' ')[1]) * PAGE_SIZE_BYTES;
+          recordVmResourceUsage(attrs, cpuPercent, rssBytes);
 
-          recordVmResourceUsage(attrs, cpuPercent, rssPages * PAGE_SIZE_BYTES);
+          if (first) return; // no CPU baseline yet
+          const guestMiB = await this.guestMemoryUsedMiB();
+          tracker.add(guestMiB === undefined
+            ? { cpu: cpuPercent / 100, memMiB: rssBytes / 1_048_576, memSource: 'rss' }
+            : { cpu: cpuPercent / 100, memMiB: guestMiB, memSource: 'guest' });
         } catch {
           // Process exited between tick and read (or /proc isn't available, e.g. non-Linux dev
           // machine) — shutdown() clears the timer on the next tick either way.
         }
       })();
-    }, 15_000);
+    }, 5_000);
     this.resourceSampleTimer.unref(); // don't keep the worker process alive just for sampling
+  }
+
+  /** Memory the guest has in use, excluding its file cache. Undefined if the guest can't say. */
+  private async guestMemoryUsedMiB(): Promise<number | undefined> {
+    const stats = await this.apiGetJson('/balloon/statistics').catch(() => undefined) as
+      { total_memory?: number; available_memory?: number } | undefined;
+    if (!stats?.total_memory || stats.available_memory === undefined) return undefined;
+    return (stats.total_memory - stats.available_memory) / 1_048_576;
+  }
+
+  /** What the job's VM used, measured so far. Undefined before the first full sample. */
+  usage(): JobUsage | undefined {
+    return this.usageTracker?.summary();
   }
 
   private async configure(): Promise<void> {
@@ -435,6 +460,11 @@ export class FirecrackerVM {
     if (useMmds) {
       await this.apiPut('/mmds/config', { ipv4_address: '169.254.169.254', network_interfaces: ['eth0'] });
     }
+    // Balloon device, never inflated: only there so the guest kernel reports its real memory use
+    // (/balloon/statistics), which the host can't see through the VM's resident memory. Older
+    // Firecracker builds without it still boot.
+    await this.apiPut('/balloon', { amount_mib: 0, deflate_on_oom: true, stats_polling_interval_s: 5 })
+      .catch(err => logEvent('firecracker', 'warn', 'balloon device unavailable; memory usage will be an overestimate', err));
     // Vsock device — guest CID 3; processes inside the VM can reach the host
     // OTel Collector at vsock CID 2 (VMADDR_CID_HOST), port 4317/4318
     await this.apiPut('/vsock', {
@@ -493,6 +523,23 @@ export class FirecrackerVM {
 
   private apiPatch(apiPath: string, body: unknown): Promise<void> {
     return this.apiRequest('PATCH', apiPath, body);
+  }
+
+  private apiGetJson(apiPath: string): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ socketPath: this.sockPath, path: apiPath, method: 'GET' }, res => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => {
+          if ((res.statusCode ?? 500) >= 400) return reject(new Error(`Firecracker ${apiPath} returned ${res.statusCode}`));
+          try { resolve(JSON.parse(data)); } catch (err) { reject(err); }
+        });
+      });
+      req.on('error', reject);
+      req.setTimeout(2_000, () => req.destroy(new Error(`Firecracker ${apiPath} timed out`)));
+      req.end();
+    });
   }
 
   private apiRequest(method: string, apiPath: string, body: unknown): Promise<void> {

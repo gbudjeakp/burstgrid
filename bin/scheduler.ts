@@ -5,6 +5,7 @@ import { WorkerPool } from '../src/scheduler/worker-pool.js';
 import { Router } from '../src/scheduler/router.js';
 import { registerSchedulerRoutes, workerTokenCheck } from '../src/scheduler/server.js';
 import { ClusterCoordinator } from '../src/scheduler/cluster.js';
+import { JobSizer, MemoryUsageHistory } from '../src/scheduler/sizing.js';
 import { JIT_PER_MINUTE, AppClient, AppClientRegistry } from '../src/github/runner.js';
 import { DEFAULT_MAX_QUEUE_DEPTH, registerWebhookRoute } from '../src/github/webhook.js';
 import { attachSharedProvisioning, unmarkProvisioned } from '../src/github/probe.js';
@@ -90,6 +91,10 @@ const backends = createBackends(queue);
 
 // Redis makes this process one replica of a cluster; without it, it must be the only scheduler.
 const cluster = backends.redis ? new ClusterCoordinator(backends.redis, pool, queue, metaCache) : undefined;
+
+// burstgrid:size=auto sizes jobs from their usage history, shared across replicas through Redis.
+const sizer = new JobSizer(backends.redis?.usageHistory() ?? new MemoryUsageHistory(), cfg.scheduler?.autoSize);
+queue.setSizer(job => sizer.resolve(job));
 if (backends.redis) {
   queue.attachRedis(backends.redis);
   router.attachRedis(backends.redis);
@@ -195,7 +200,7 @@ await app.register(rateLimit, {
 });
 
 registerSchedulerRoutes(app, pool, queue, BURSTGRID_WORKER_TOKEN,
-  { cache: metaCache, history: backends.jobHistory, isDraining: () => draining, cluster });
+  { cache: metaCache, history: backends.jobHistory, isDraining: () => draining, cluster, sizer, runright: cfg.scheduler?.runright });
 
 const reconciler = new Reconciler(
   registry, queue, () => draining, maxQueueDepth,

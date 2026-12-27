@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Redis } from 'ioredis';
-import { ExecutionTier, type Job } from '../types/index.js';
+import { ExecutionTier, type Job, type JobUsage } from '../types/index.js';
+import { HISTORY_RUNS, redisUsageKey, type UsageHistoryStore } from '../scheduler/sizing.js';
 import type { WorkerSnapshot } from './types.js';
 
 /**
@@ -283,6 +284,21 @@ export class RedisQueueBackend {
       fn(event);
     });
     await this.sub.subscribe(EVENTS);
+  }
+
+  // ── Usage history (burstgrid:size=auto) ──────────────────────────────────────
+
+  /** Shared per-job usage history, kept 30 days after a job's last run. */
+  usageHistory(): UsageHistoryStore {
+    const TTL_MS = 30 * 24 * 3_600_000;
+    return {
+      push: async (key, usage) => {
+        const k = redisUsageKey(key);
+        await this.exec(this.redis.pipeline().lpush(k, JSON.stringify(usage)).ltrim(k, 0, HISTORY_RUNS - 1).pexpire(k, TTL_MS));
+      },
+      recent: async key => (await this.redis.lrange(redisUsageKey(key), 0, HISTORY_RUNS - 1))
+        .map(s => JSON.parse(s) as JobUsage),
+    };
   }
 
   async close(): Promise<void> {

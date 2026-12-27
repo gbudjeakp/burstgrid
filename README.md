@@ -2,22 +2,58 @@
 
 > **Beta — experimental.** Core APIs are stable; schema may change between minor versions.
 
-Self-hosted GitHub Actions runners on Firecracker microVMs. A TypeScript scheduler receives `workflow_job` webhooks, dispatches jobs to EC2 bare-metal hosts over SSE, and each job boots into a dedicated microVM in under 200 ms — isolated kernel, isolated disk, destroyed on exit.
+**Self-hosted GitHub Actions runners where every job gets its own throwaway microVM.**
 
-**Good fit:** 20+ concurrent jobs, strict isolation (SOC 2/HIPAA), or mixed CPU + GPU pipelines.
-**Not a fit:** <50 jobs/day, already on Kubernetes (use [ARC](https://github.com/actions/actions-runner-controller)), or highly variable load.
+BurstGrid runs your Actions jobs on bare-metal EC2 hosts in your own AWS account. Each job boots a fresh [Firecracker](https://firecracker-microvm.github.io/) microVM in under 200 ms, with its own kernel and disk. The VM is destroyed when the job ends, so nothing carries over to the next one.
+
+- **Safe for untrusted code.** Self-hosted runners normally keep state between jobs, so GitHub warns against them for public repos. A VM per job removes that risk. Jobs get full root and Docker with no privileged containers and no shared Docker socket.
+- **Many jobs per host.** Jobs are packed onto hosts by vCPU and memory, so one big machine runs many builds side by side instead of one at a time.
+- **Your account, your data.** Code, secrets and caches stay in your AWS account. You pay AWS directly for the hosts; there is no per-minute fee.
+
+**Good fit:** 20+ concurrent jobs, strict isolation (SOC 2/HIPAA), public repos that take outside PRs, or mixed CPU + GPU pipelines.
+**Not a fit:** <50 jobs/day (a bare-metal host costs the same idle or busy), or you're already on Kubernetes (use [ARC](https://github.com/actions/actions-runner-controller)).
 
 → **[Full docs](https://gbudjeakp.github.io/burstgrid/)** — setup guide, env var reference, production deploy, HA, spot handling, observability.
 
-## Quick start
+## Try it
+
+### 1. On your laptop, in about 2 minutes (no AWS, no KVM)
+
+Needs Docker and pnpm.
 
 ```bash
-# Docker (scheduler + simulated worker)
-docker compose -f docker-compose.dev.yml up
-node --import tsx/esm scripts/inject-job.ts --count 3
+make demo        # scheduler + simulated worker, then queues 5 test jobs and tails the logs
+make demo-stop   # tear it down
 ```
 
-Without Docker:
+You'll watch jobs get queued, packed onto the worker and finished. The worker simulates VMs, so no real job code runs.
+
+### 2. On AWS, with your real workflows
+
+Needs `aws` and `terraform`, and costs real money from here on: a bare-metal host bills by the hour while it runs.
+
+```bash
+npx burstgrid up --region us-west-2 --allow-http   # trial; use --domain/--zone-id for HTTPS
+```
+
+This prints a webhook URL and secret. Add them to a GitHub App (or a repo webhook) for `workflow_job` events. See [Production deploy](#production-deploy) for the full options.
+
+### 3. Move a workflow over
+
+```bash
+npx burstgrid migrate           # shows the runs-on lines it would change
+npx burstgrid migrate --write   # saves them
+```
+
+It changes `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm` and similar to `[self-hosted, linux, x86_64, burstgrid:size=large]` (or `arm64`), leaving the rest of each file as it was. It lists lines it can't change, such as `${{ matrix.os }}` or Windows and macOS jobs, for you to edit by hand. Use `--size` to choose a different VM size.
+
+GitHub reserves the `ubuntu-*` labels for its own runners, so this edit is required. BurstGrid can't take those jobs on its own.
+
+> **Note:** the default VM image has git, Docker and the runner, but not the full set of tools preinstalled on GitHub's `ubuntu-latest`. Jobs that rely on those tools should use `actions/setup-*` steps or a custom image (`burstgrid build`).
+
+### Developing BurstGrid
+
+Run the parts by hand, without Docker:
 
 ```bash
 pnpm install
@@ -29,13 +65,7 @@ node --import tsx/esm scripts/inject-job.ts --count 5 --size large # terminal 3
 
 Forward real webhooks locally: `gh webhook forward --repo=owner/repo --events=workflow_job --url=http://localhost:8080/webhook/github`
 
-### Local AWS dev environment
-
-```bash
-make dev-aws   # or: pnpm dev:aws
-```
-
-One command: starts [Floci](https://github.com/floci-io/floci) (a local AWS emulator), seeds the same EC2/IAM/SSM/S3/SQS/DynamoDB resources Terraform creates in production, then runs the scheduler and worker agent with hot reload (`tsx watch` — edit code, see it restart automatically). Lets you confirm AWS-touching changes (autoscaling, SSM secrets, the S3 cache) actually work before paying for real AWS. `make dev-aws-stop` tears it down.
+`make dev-aws` (or `pnpm dev:aws`) starts [Floci](https://github.com/floci-io/floci), a local AWS emulator, seeds the same EC2/IAM/SSM/S3/SQS/DynamoDB resources Terraform creates in production, and runs the scheduler and worker agent with hot reload. Use it to check AWS-touching changes (autoscaling, SSM secrets, the S3 cache) without paying for real AWS. `make dev-aws-stop` tears it down.
 
 ## Workflows
 
@@ -49,6 +79,8 @@ jobs:
 ```
 
 Size via `burstgrid:size=` (small → 8xlarge) and memory tier via `burstgrid:family=compute|general|memory` — see the [docs](https://gbudjeakp.github.io/burstgrid/#config-shape-matrix) for the full table.
+
+**Let BurstGrid pick the size.** `burstgrid:size=auto` sizes each VM from what the job used on its last 10 runs: p95 CPU plus 20% and p95 memory plus 30%, measured from the host so job code can't change the numbers. A job with no history gets `large`, and a job is never shrunk below that until it has 3 runs. A size grows at most one step per run and stops at `2xlarge`; change both with `scheduler.autoSize` (`BURSTGRID_AUTO_SIZE_DEFAULT`, `BURSTGRID_AUTO_SIZE_MAX`). GitHub gives a queued job to any idle runner whose labels match, so history is kept per repo and label set: give jobs that need different sizes distinct labels (`[self-hosted, burstgrid:size=auto, e2e]`). Every finished job logs `job usage` with what it used and the size `auto` would pick next. Set `BURSTGRID_RUNRIGHT_URL` (and `BURSTGRID_RUNRIGHT_API_KEY`) to send the same figures to a [RunRight Platform](https://github.com/Songram-App/runright-platform) server for dashboards and trends.
 
 **Labels are yours to choose.** Any custom label (`my-team`, `nightly`) runs on any suitable host. To pin a label to certain hosts, list it in that fleet's `capabilities` and in its workers' `BURSTGRID_CAPABILITIES`; jobs with it then only run there. Arch, OS, GPU and `docker` labels must always match the host. Set `scheduler.labelMatching: strict` to require every label to be listed. Jobs for GitHub-hosted images (`ubuntu-*`, `windows-*`, `macos-*`) are skipped unless they also name `self-hosted` or a `burstgrid:` label; change the list with `scheduler.ignoreLabels`.
 

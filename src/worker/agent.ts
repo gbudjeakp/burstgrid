@@ -1,4 +1,4 @@
-import type { JobAssignment, JobStatus, WorkerHeartbeat, WorkerRegistration, JobUpdate, RootfsImage } from '../types/index.js';
+import type { JobAssignment, JobStatus, JobUsage, WorkerHeartbeat, WorkerRegistration, JobUpdate, RootfsImage } from '../types/index.js';
 import { JobStatus as Status } from '../types/index.js';
 import { Slot, type SlotMode } from './slot.js';
 import { CacheServer } from './cache-server.js';
@@ -220,6 +220,8 @@ export class WorkerAgent {
     const slotIndex = this.freeSlotIndices.pop() ?? 0;
     const slot = new Slot({
       jobId: job.jobId,
+      vcpus: job.vcpus,
+      memoryMiB: job.memoryMiB,
       mode: this.cfg.mode ?? 'firecracker',
       vmImagePath: this.cfg.vmImagePath,
       kernelPath: this.cfg.kernelPath,
@@ -248,6 +250,7 @@ export class WorkerAgent {
     let outcome = Status.Completed;
     let error: string | undefined;
     let reported: Promise<void> | undefined;
+    let usage: JobUsage | undefined;
     try {
       await slot.start(job.runnerToken, job.labels, job.jitConfig);
       reported = this.reportStatus(job.jobId, Status.Running);
@@ -256,6 +259,7 @@ export class WorkerAgent {
       outcome = Status.Failed;
       error = String(err);
     } finally {
+      try { usage = slot.usage(); } catch { /* measurement must never block cleanup */ }
       await slot.destroy().catch(err => logEvent('agent', 'warn', 'slot cleanup error', err));
       this.freeSlotIndices.push(slotIndex);
       this.runningJobs.delete(job.jobId);
@@ -266,7 +270,7 @@ export class WorkerAgent {
     }
     // Last, because the scheduler reuses the capacity as soon as it hears the job is over.
     await reported; // keep reports in order
-    await this.reportStatus(job.jobId, outcome, error);
+    await this.reportStatus(job.jobId, outcome, error, usage);
   }
 
   /** Notify the scheduler to immediately requeue all inflight jobs for this worker. */
@@ -276,8 +280,8 @@ export class WorkerAgent {
     );
   }
 
-  private async reportStatus(jobId: string, status: JobStatus, error?: string): Promise<void> {
-    const body: JobUpdate = { jobId, workerId: this.cfg.workerId, status, error };
+  private async reportStatus(jobId: string, status: JobStatus, error?: string, usage?: JobUsage): Promise<void> {
+    const body: JobUpdate = { jobId, workerId: this.cfg.workerId, status, error, usage };
     // A lost report leaves the job looking alive, so ride out a scheduler restart or failover.
     for (let attempt = 1; ; attempt++) {
       try {

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { mintCacheToken } from './cache-server.js';
 import { FirecrackerVM, VM_BOOT_TARGET_MS, type VMConfig } from './firecracker.js';
 import type { SnapshotPool } from './snapshot-pool.js';
-import { vmSizeFromLabels, type RootfsImage } from '../types/index.js';
+import { vmSizeFromLabels, type JobUsage, type RootfsImage } from '../types/index.js';
 import { logEvent, recordRunnerSetupFailure } from '../telemetry/index.js';
 
 /** How the slot executes jobs on this host. */
@@ -33,6 +33,9 @@ function sanitizeEnv(env: Record<string, string>): Record<string, string> {
 }
 
 export interface SlotConfig {
+  /** VM size the scheduler chose. Defaults to the size the job's labels ask for. */
+  vcpus?: number;
+  memoryMiB?: number;
   jobId: string;
   mode: SlotMode;
   vmImagePath: string;
@@ -91,7 +94,9 @@ export class Slot {
     // simulate: sleep VM_BOOT_TARGET_MS so callers experience realistic boot latency
     if (this.cfg.mode === 'simulate') { await sleep(VM_BOOT_TARGET_MS); return; }
 
-    const { memoryMiB, vcpus } = vmSizeFromLabels(labels);
+    const fromLabels = vmSizeFromLabels(labels);
+    const vcpus = this.cfg.vcpus ?? fromLabels.vcpus;
+    const memoryMiB = this.cfg.memoryMiB ?? fromLabels.memoryMiB;
 
     if (this.cfg.mode === 'firecracker') {
       const rootfsPath = resolveRootfs(labels, this.cfg.imageCatalog, this.cfg.imageDir, this.cfg.vmImagePath);
@@ -177,6 +182,18 @@ export class Slot {
     if (this.vm) return this.vm.wait();
     if (this.procExit) return this.procExit;
     throw new Error('slot not started');
+  }
+
+  /** What the job's VM used, measured from the host. Call before destroy(). */
+  usage(): JobUsage | undefined {
+    if (this.cfg.mode === 'simulate' && this.cfg.vcpus && this.cfg.memoryMiB) {
+      // Fixed made-up figures (60% CPU, 40% memory) so the demo shows burstgrid:size=auto at work.
+      const cpu = Math.round(this.cfg.vcpus * 0.6 * 100) / 100;
+      const mem = Math.round(this.cfg.memoryMiB * 0.4);
+      return { vcpus: this.cfg.vcpus, memoryMiB: this.cfg.memoryMiB, durationSeconds: 1, samples: 1,
+        cpuAvg: cpu, cpuP95: cpu, cpuPeak: cpu, memP95MiB: mem, memPeakMiB: mem, memSource: 'guest' };
+    }
+    return this.vm?.usage();
   }
 
   async destroy(): Promise<void> {

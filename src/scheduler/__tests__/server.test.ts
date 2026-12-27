@@ -4,6 +4,8 @@ import { ExecutionTier } from '../../types/index.js';
 import { JobQueue } from '../queue.js';
 import { WorkerPool } from '../worker-pool.js';
 import { registerSchedulerRoutes } from '../server.js';
+import { JobMetaCache } from '../job-meta-cache.js';
+import { JobSizer, MemoryUsageHistory, usageKey } from '../sizing.js';
 
 function buildApp(workerToken = '') {
   const app = Fastify({ logger: false });
@@ -156,6 +158,30 @@ describe('input validation', () => {
     const res = await buildApp(TOKEN).inject({
       method: 'POST', url: '/v1/jobs/j-1/status', headers: auth,
       body: JSON.stringify({ status: 'exploded', workerId: 'w-1' }),
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('records the usage sent with a final status', async () => {
+    const history = new MemoryUsageHistory();
+    const cache = new JobMetaCache();
+    const labels = ['self-hosted', 'burstgrid:size=auto'];
+    cache.set('j-2', { owner: 'acme', repo: 'app', runId: 1, tier: ExecutionTier.Standard, labels });
+    const app = Fastify({ logger: false });
+    registerSchedulerRoutes(app, new WorkerPool(), new JobQueue(), TOKEN, { cache, sizer: new JobSizer(history) });
+    const usage = { vcpus: 4, memoryMiB: 4_096, durationSeconds: 60, samples: 12, cpuAvg: 1, cpuP95: 1.5, cpuPeak: 2, memP95MiB: 900, memPeakMiB: 1_000, memSource: 'guest' };
+    const res = await app.inject({
+      method: 'POST', url: '/v1/jobs/j-2/status', headers: auth,
+      body: JSON.stringify({ status: 'completed', workerId: 'w-1', usage }),
+    });
+    expect(res.statusCode).toBe(200);
+    await vi.waitFor(async () => expect(await history.recent(usageKey('acme', 'app', labels))).toEqual([usage]));
+  });
+
+  it('rejects malformed usage', async () => {
+    const res = await buildApp(TOKEN).inject({
+      method: 'POST', url: '/v1/jobs/j-1/status', headers: auth,
+      body: JSON.stringify({ status: 'completed', workerId: 'w-1', usage: { vcpus: -1 } }),
     });
     expect(res.statusCode).toBe(400);
   });

@@ -21,7 +21,7 @@ RUN install -m0755 -d /etc/apt/keyrings \
  && apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io \
  && rm -rf /var/lib/apt/lists/*
 
-ARG RUNNER_VERSION=2.319.1
+ARG RUNNER_VERSION=2.339.1
 ARG TARGETARCH=amd64
 RUN RUNNER_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") \
  && mkdir -p /opt/actions-runner && cd /opt/actions-runner \

@@ -86,7 +86,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ── 6. GitHub Actions runner ──────────────────────────────────────────────────
 # Required. The runner binary handles communication with GitHub.
 # Pin RUNNER_VERSION to a known-good release.
-ARG RUNNER_VERSION=2.319.1
+ARG RUNNER_VERSION=2.339.1
 # TARGETARCH is injected by build-rootfs.sh (amd64 or arm64); map to runner arch naming.
 ARG TARGETARCH=amd64
 RUN RUNNER_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") \

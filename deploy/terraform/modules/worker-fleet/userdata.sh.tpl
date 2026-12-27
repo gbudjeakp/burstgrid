@@ -4,7 +4,7 @@ set -euo pipefail
 exec > >(tee /var/log/burstgrid-bootstrap.log) 2>&1
 
 BUCKET="${s3_artifacts_bucket}"
-RUNNER_VERSION="2.319.1"
+RUNNER_VERSION="2.339.1"
 FIRECRACKER_VERSION="${firecracker_version}"
 
 # ── IMDSv2: resolve instance metadata ────────────────────────────────────────

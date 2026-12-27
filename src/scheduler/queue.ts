@@ -29,9 +29,15 @@ export class JobQueue extends EventEmitter {
   private shared?: RedisQueueBackend;
   private arrivals: Array<{ at: number; labels: string[] }> = [];
   private ignorePatterns: string[] = DEFAULT_IGNORE_LABELS;
+  private sizer?: (job: Job) => Promise<unknown>;
 
   attachRedis(backend: RedisQueueBackend): void {
     this.shared = backend;
+  }
+
+  /** Called on each new job before it is stored, e.g. to pick a size for burstgrid:size=auto. */
+  setSizer(sizer: (job: Job) => Promise<unknown>): void {
+    this.sizer = sizer;
   }
 
   setIgnoreLabels(patterns: string[]): void {
@@ -49,6 +55,8 @@ export class JobQueue extends EventEmitter {
    */
   async enqueue(job: Job): Promise<boolean> {
     job.queuedAt = new Date();
+    // Sizing must never block a job: without a size it runs at its labels' size.
+    if (this.sizer) await this.sizer(job).catch(() => undefined);
     if (this.shared) {
       if (!await this.shared.enqueue(job)) return false;
       this.addLocal(job);

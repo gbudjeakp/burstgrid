@@ -107,6 +107,17 @@ export function recommendSize(history: JobUsage[], opts: AutoSizeOptions = {}): 
 export interface UsageHistoryStore {
   push(key: string, usage: JobUsage): Promise<void>;
   recent(key: string): Promise<JobUsage[]>;
+  /** Keys with history, for the sizing report. */
+  keys(): Promise<string[]>;
+}
+
+/** One row of the sizing report: a job (repo + labels), what it used and what auto picks next. */
+export interface SizingRow {
+  repo: string;
+  labels: string[];
+  runs: number;
+  last: Pick<JobUsage, 'vcpus' | 'memoryMiB' | 'cpuP95' | 'memP95MiB' | 'memSource' | 'durationSeconds'>;
+  next: SizeChoice;
 }
 
 export class MemoryUsageHistory implements UsageHistoryStore {
@@ -124,6 +135,10 @@ export class MemoryUsageHistory implements UsageHistoryStore {
   recent(key: string): Promise<JobUsage[]> {
     return Promise.resolve(this.runs.get(key) ?? []);
   }
+
+  keys(): Promise<string[]> {
+    return Promise.resolve([...this.runs.keys()]);
+  }
 }
 
 /** Redis key for a usage key; hashed so labels can't build odd or huge key names. */
@@ -139,6 +154,24 @@ export class JobSizer {
     const key = usageKey(owner, repo, labels);
     await this.store.push(key, usage);
     return recommendSize(await this.store.recent(key), this.opts);
+  }
+
+  /** Every job with history, most runs first. */
+  async report(limit = 500): Promise<SizingRow[]> {
+    const rows: SizingRow[] = [];
+    for (const key of (await this.store.keys()).slice(0, 5_000)) {
+      const runs = await this.store.recent(key);
+      if (runs.length === 0) continue;
+      const [repo, labelList] = key.split('|');
+      const labels = labelList ? labelList.split(',') : [];
+      const { vcpus, memoryMiB, cpuP95, memP95MiB, memSource, durationSeconds } = runs[0];
+      rows.push({
+        repo, labels, runs: runs.length,
+        last: { vcpus, memoryMiB, cpuP95, memP95MiB, memSource, durationSeconds },
+        next: recommendSize(runs, this.opts),
+      });
+    }
+    return rows.sort((a, b) => b.runs - a.runs || a.repo.localeCompare(b.repo)).slice(0, limit);
   }
 
   /** Sets job.size for a `burstgrid:size=auto` job. Leaves other jobs alone. */

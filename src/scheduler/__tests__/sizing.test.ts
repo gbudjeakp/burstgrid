@@ -72,9 +72,21 @@ describe('JobSizer', () => {
   });
 
   it('falls back to the default when history cannot be read', async () => {
-    const sizer = new JobSizer({ push: async () => {}, recent: async () => { throw new Error('down'); } });
+    const sizer = new JobSizer({ push: async () => {}, recent: async () => { throw new Error('down'); }, keys: async () => [] });
     const auto = job(['burstgrid:size=auto']);
     await sizer.resolve(auto);
     expect(auto.size).toEqual({ vcpus: 4, memoryMiB: 4_096 });
+  });
+});
+
+describe('JobSizer.report', () => {
+  it('lists each job with its last run and next size, busiest first', async () => {
+    const sizer = new JobSizer(new MemoryUsageHistory());
+    await sizer.record('acme', 'app', ['self-hosted', 'burstgrid:size=auto', 'e2e'], run({ cpuP95: 3 }));
+    for (let i = 0; i < 3; i++) await sizer.record('acme', 'web', ['self-hosted', 'burstgrid:size=auto'], run());
+    const rows = await sizer.report();
+    expect(rows.map(r => [r.repo, r.runs])).toEqual([['acme/web', 3], ['acme/app', 1]]);
+    expect(rows[1]).toMatchObject({ labels: ['e2e', 'self-hosted'], last: { cpuP95: 3, vcpus: 4 }, next: { size: 'large' } });
+    expect(rows[0].next).toMatchObject({ size: 'medium' });
   });
 });

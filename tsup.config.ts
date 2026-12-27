@@ -16,6 +16,7 @@ export default defineConfig({
     env: 'bin/env.ts',
     migrate: 'bin/migrate.ts',
     ssh: 'bin/ssh.ts',
+    sizes: 'bin/sizes.ts',
     'github-app': 'bin/github-app.ts',
   },
   format: ['esm'],

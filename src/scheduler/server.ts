@@ -284,6 +284,9 @@ export function registerSchedulerRoutes(
     queuedJobs: queue.depth,
   }));
 
+  // What burstgrid:size=auto has learned: per job, what it used last and the size it picks next.
+  app.get('/v1/sizing', { preHandler }, async () => ({ jobs: await opts.sizer?.report() ?? [] }));
+
   app.get('/health/live',  async (_, reply) => reply.status(200).send({ ok: true }));
   app.get('/health/ready', async (_, reply) => {
     const draining = opts.isDraining?.() ?? false;

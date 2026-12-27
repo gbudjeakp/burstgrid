@@ -20,6 +20,7 @@ Commands:
   init      Scaffold burstgrid.config.yaml from live AWS resources
   validate  Parse and validate an existing burstgrid.config.yaml
   github-app Create BurstGrid's GitHub App in one click (up runs this)
+  sizes     What burstgrid:size=auto has learned, per job
   ssh       SSH into a burstgrid:debug job's VM (through SSM; no open ports)
   migrate   Point workflows on ubuntu-latest (and other hosted Linux images) at BurstGrid
 
@@ -73,6 +74,9 @@ switch (cmd) {
     break;
   case 'github-app':
     await import(path.join(__dirname, `github-app${ext}`));
+    break;
+  case 'sizes':
+    await import(path.join(__dirname, `sizes${ext}`));
     break;
   case 'ssh':
     await import(path.join(__dirname, `ssh${ext}`));

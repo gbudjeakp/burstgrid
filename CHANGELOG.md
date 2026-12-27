@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.18.0](https://github.com/gbudjeakp/burstgrid/compare/v1.17.0...v1.18.0) (2026-12-27)
+
+
+### Features
+
+* boot-test arm64 VM images in QEMU where there is no KVM ([#71](https://github.com/gbudjeakp/burstgrid/issues/71)) ([95164d5](https://github.com/gbudjeakp/burstgrid/commit/95164d565fb08a2bf3e899488958e38913f3806a))
+
+
+### Bug Fixes
+
+* publish arm64 VM images even though hosted arm64 runners have no KVM ([#69](https://github.com/gbudjeakp/burstgrid/issues/69)) ([c884fdf](https://github.com/gbudjeakp/burstgrid/commit/c884fdf2e1cb5188cb6442f05e613b0a17773ed3))
+
 ## [1.17.0](https://github.com/gbudjeakp/burstgrid/compare/v1.16.0...v1.17.0) (2026-12-27)
 
 

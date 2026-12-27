@@ -16,6 +16,7 @@ export default defineConfig({
     env: 'bin/env.ts',
     migrate: 'bin/migrate.ts',
     ssh: 'bin/ssh.ts',
+    'github-app': 'bin/github-app.ts',
   },
   format: ['esm'],
   platform: 'node',

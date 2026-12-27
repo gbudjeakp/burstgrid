@@ -36,7 +36,14 @@ Needs `aws` and `terraform`, and costs real money from here on: a bare-metal hos
 npx burstgrid up --region us-west-2 --allow-http   # trial; use --domain/--zone-id for HTTPS
 ```
 
-This prints a webhook URL and secret. Add them to a GitHub App (or a repo webhook) for `workflow_job` events. See [Production deploy](#production-deploy) for the full options.
+That one command:
+
+- copies the published VM images to your S3 bucket (nothing to build),
+- opens your browser to create BurstGrid's GitHub App: click **Create**, pick the repositories, click **Install** (`--org <org>` for an organization),
+- checks your EC2 vCPU quota (one bare-metal worker needs 64; `--request-quota` asks AWS for more),
+- deploys, and points the App's webhook at the scheduler.
+
+See [Production deploy](#production-deploy) for the full options.
 
 ### 3. Move a workflow over
 
@@ -49,7 +56,7 @@ It changes `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-24.04-arm` and similar to `[
 
 GitHub reserves the `ubuntu-*` labels for its own runners, so this edit is required. BurstGrid can't take those jobs on its own.
 
-> **Note:** the default VM image has git, Docker and the runner, but not the full set of tools preinstalled on GitHub's `ubuntu-latest`. Jobs that rely on those tools should use `actions/setup-*` steps or a custom image (`burstgrid build`).
+> **VM images.** The default `full` image has the tools of GitHub's `ubuntu-latest`: Docker with buildx and compose, gh, the AWS CLI, Java, build tools, and Node 20/22/24, Python 3.12/3.13 and Go in the Actions tool cache, so `actions/setup-node`, `setup-python` and `setup-go` find them without downloading. It's rebuilt weekly. `--image minimal` (git, Docker and the runner) is smaller; `burstgrid build` makes your own.
 
 ### Developing BurstGrid
 

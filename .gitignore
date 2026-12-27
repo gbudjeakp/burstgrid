@@ -16,3 +16,4 @@ deploy/burstgrid.config.prod.yaml
 data.txt
 ARCHITECTURE.docx
 ARCHITECTURE.md
+deploy/terraform/.github-app.json

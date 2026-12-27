@@ -7,7 +7,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git git-lfs \
     procps \
     libicu-dev libssl-dev \
- && rm -rf /var/lib/apt/lists/*
+    # openssh-server: only started for burstgrid:debug jobs (see vm-init.sh)
+    openssh-server \
+ && rm -rf /var/lib/apt/lists/* \
+ # Host keys are made fresh in each VM; baked ones would be shared by every VM from this image.
+ && rm -f /etc/ssh/ssh_host_*
 
 # Docker CE
 RUN install -m0755 -d /etc/apt/keyrings \
@@ -21,7 +25,7 @@ RUN install -m0755 -d /etc/apt/keyrings \
  && apt-get install -y --no-install-recommends docker-ce docker-ce-cli containerd.io \
  && rm -rf /var/lib/apt/lists/*
 
-ARG RUNNER_VERSION=2.319.1
+ARG RUNNER_VERSION=2.339.1
 ARG TARGETARCH=amd64
 RUN RUNNER_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") \
  && mkdir -p /opt/actions-runner && cd /opt/actions-runner \

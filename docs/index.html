@@ -290,7 +290,7 @@
 
 <h2 id="quick-start">Quick start</h2>
 <p>You need the <code>aws</code> CLI and <code>terraform</code>. Pass a domain and a Route 53 zone so Terraform can create the HTTPS certificate and DNS record, or use <code>--allow-http</code> for a trial.</p>
-<pre><code>npx burstgrid up --region us-west-2 --domain hooks.example.com --zone-id Z0123456789</code></pre>
+<pre><code>pnpm burstgrid up --region us-west-2 --domain hooks.example.com --zone-id Z0123456789</code></pre>
 <p><code>up</code> runs the steps below in order. Add <code>--build-images</code> if the rootfs and kernel are not in S3 yet, <code>--bake-ami</code> for faster worker boot, and <code>--arch arm64|x86_64|both</code> to choose architectures. You can also run the steps yourself:</p>
 <ol class="steps">
   <li>
@@ -298,7 +298,7 @@
   </li>
   <li>
     <p><strong>Set up.</strong> Detects your VPC, subnet and AMI, generates the webhook and worker secrets in SSM, and writes <code>terraform.tfvars</code>.</p>
-    <pre><code>npx burstgrid setup</code></pre>
+    <pre><code>pnpm burstgrid setup</code></pre>
   </li>
   <li>
     <p><strong>Build images.</strong> Needs Docker. Use an ARM64 host for ARM64 images. <code>burstgrid up --build-images</code> does this for you.</p>
@@ -310,9 +310,9 @@ aws s3 cp vmlinux-aarch64 s3://&lt;bucket&gt;/vmlinux-aarch64</code></pre>
   </li>
   <li>
     <p><strong>Deploy and link.</strong> <code>deploy</code> builds, uploads to S3 and runs <code>terraform apply</code>. <code>init</code> writes the new launch template IDs into <code>burstgrid.config.yaml</code>, which the autoscaler needs before it can launch workers.</p>
-    <pre><code>npx burstgrid deploy
-npx burstgrid init
-npx burstgrid doctor   # preflight checks</code></pre>
+    <pre><code>pnpm burstgrid deploy
+pnpm burstgrid init
+pnpm burstgrid doctor   # preflight checks</code></pre>
   </li>
 </ol>
 <p>Request a vCPU quota increase for <em>Running On-Demand Standard</em> and <em>Standard Spot</em> instances first. A <code>c6g.metal</code> worker uses 64 vCPUs and default limits are often 32 to 64.</p>
@@ -323,8 +323,8 @@ BURSTGRID_WEBHOOK_SECRET=dev-secret
 BURSTGRID_WORKER_TOKEN=dev-token
 GITHUB_TOKEN=ghp_xxx
 
-npx burstgrid scheduler   # terminal 1
-npx burstgrid worker      # terminal 2</code></pre>
+pnpm burstgrid scheduler   # terminal 1
+pnpm burstgrid worker      # terminal 2</code></pre>
 <p>Simulate mode runs the real webhook, queue, router and dispatch path, with jobs executing in child processes. <code>make dev-aws</code> goes one step further and runs against the Floci AWS emulator.</p>
 
 <h2 id="workflows">Using it in workflows</h2>
@@ -343,7 +343,7 @@ npx burstgrid worker      # terminal 2</code></pre>
 <p>Other labels: <code>burstgrid:family=compute|general|memory</code> for memory per vCPU, <code>burstgrid:image=&lt;name&gt;</code> for a custom image, and an architecture label to target x86 or ARM fleets.</p>
 
 <h2 id="configuration">Configuration</h2>
-<p>Config lives in <code>burstgrid.config.yaml</code> (or <code>BURSTGRID_CONFIG</code>). Every key is camelCase and also settable by environment variable, with env taking precedence. <code>npx burstgrid env</code> lists everything with current values and secrets masked. Run <code>npx burstgrid doctor</code> before a real rollout.</p>
+<p>Config lives in <code>burstgrid.config.yaml</code> (or <code>BURSTGRID_CONFIG</code>). Every key is camelCase and also settable by environment variable, with env taking precedence. <code>pnpm burstgrid env</code> lists everything with current values and secrets masked. Run <code>pnpm burstgrid doctor</code> before a real rollout.</p>
 <p>Authentication fails closed: the scheduler will not start without <code>BURSTGRID_WEBHOOK_SECRET</code> and <code>BURSTGRID_WORKER_TOKEN</code> (24+ characters). <code>BURSTGRID_INSECURE_DEV=true</code> relaxes this for local work and is ignored when <code>NODE_ENV=production</code>.</p>
 
 <h3 id="secrets">Where secrets come from</h3>
@@ -503,7 +503,7 @@ BURSTGRID_S3_CACHE_REGION=us-west-2</code></pre>
 
 <h2 id="custom-images">Custom images</h2>
 <p>Every rootfs is built from a Dockerfile you own. Copy <code>rootfs/template/Dockerfile</code>, keep the sections you need, and add your tools. The runner binary is required.</p>
-<pre><code>npx burstgrid build rootfs/my-image/Dockerfile --size 4G --push</code></pre>
+<pre><code>pnpm burstgrid build rootfs/my-image/Dockerfile --size 4G --push</code></pre>
 <p>This runs <code>docker export</code> and <code>mkfs.ext4</code> to produce a bootable image, injects <code>vm-init.sh</code> as PID 1, and uploads it to S3 with <code>--push</code>. Pull it onto your workers, then register it by name:</p>
 <pre><code><span class="file">burstgrid.config.yaml</span>worker:
   images:

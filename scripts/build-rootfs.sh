@@ -40,22 +40,33 @@ docker buildx build --platform "$DOCKER_PLATFORM" \
 echo "[build-rootfs] exporting filesystem to $WORK_DIR/rootfs..."
 mkdir -p "$WORK_DIR/rootfs"
 docker create --name "$TAG" --platform "$DOCKER_PLATFORM" "$TAG"
-docker export "$TAG" | tar -C "$WORK_DIR/rootfs" -xf -
+# As root, so files keep their owners and setuid bits (sudo, ping); as any other user tar quietly
+# drops them and the VM gets a broken sudo and an sshd that refuses its own config.
+SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
+docker export "$TAG" | $SUDO tar -C "$WORK_DIR/rootfs" --numeric-owner -xpf -
 
 # Copy the BurstGrid VM init script if not already present in the image.
 if [[ ! -f "$WORK_DIR/rootfs/sbin/burstgrid-init" ]]; then
   echo "[build-rootfs] installing burstgrid-init into rootfs..."
-  install -Dm755 "$(dirname "$0")/vm-init.sh" "$WORK_DIR/rootfs/sbin/burstgrid-init"
+  $SUDO install -Dm755 "$(dirname "$0")/vm-init.sh" "$WORK_DIR/rootfs/sbin/burstgrid-init"
+fi
+
+# SSH debugging commands (burstgrid:debug jobs): always the current version.
+$SUDO install -Dm755 "$(dirname "$0")/burstgrid-debug.sh" "$WORK_DIR/rootfs/usr/local/bin/burstgrid-debug"
+$SUDO install -Dm755 "$(dirname "$0")/burstgrid-continue.sh" "$WORK_DIR/rootfs/usr/local/bin/burstgrid-continue"
+if [[ ! -x "$WORK_DIR/rootfs/usr/sbin/sshd" ]]; then
+  echo "[build-rootfs] note: no sshd in this image, so burstgrid:debug jobs can't be reached over SSH (add openssh-server)"
 fi
 
 echo "[build-rootfs] creating ${IMG_SIZE} ext4 image at $OUTPUT..."
 mkdir -p "$(dirname "$OUTPUT")"
 dd if=/dev/zero of="$OUTPUT" bs=1 count=0 seek="$IMG_SIZE" 2>/dev/null
-mkfs.ext4 -F -d "$WORK_DIR/rootfs" "$OUTPUT"
+$SUDO mkfs.ext4 -F -d "$WORK_DIR/rootfs" "$OUTPUT"
+[ -z "$SUDO" ] || sudo chown "$(id -u):$(id -g)" "$OUTPUT"
 
 if [[ "$COMPRESS" == "--compress" ]]; then
   echo "[build-rootfs] compressing → ${OUTPUT}.gz ..."
-  gzip -9 -k "$OUTPUT"
+  if command -v pigz >/dev/null 2>&1; then pigz -9 -k "$OUTPUT"; else gzip -9 -k "$OUTPUT"; fi
   echo "[build-rootfs] compressed: $(du -sh "${OUTPUT}.gz" | cut -f1)"
 fi
 

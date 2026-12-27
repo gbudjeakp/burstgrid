@@ -7,14 +7,14 @@
  * default. Writes terraform.tfvars ready for `burstgrid deploy`.
  *
  * Usage:
- *   npx burstgrid setup                     # bucket name derived from account ID
- *   npx burstgrid setup --bucket my-bucket
- *   npx burstgrid setup --region us-west-2
- *   npx burstgrid setup --ami ami-0abc123456789   # skip detection, use this AMI
- *   npx burstgrid setup --secret-source terraform # legacy: write secrets to tfvars
- *   npx burstgrid setup --force             # overwrite existing terraform.tfvars
- *   npx burstgrid setup --domain burstgrid.example.com --zone-id Z0123456789  # HTTPS webhook (ALB + ACM)
- *   npx burstgrid setup --allow-http         # trial only: plain-HTTP webhook, no domain needed
+ *   pnpm burstgrid setup                     # bucket name derived from account ID
+ *   pnpm burstgrid setup --bucket my-bucket
+ *   pnpm burstgrid setup --region us-west-2
+ *   pnpm burstgrid setup --ami ami-0abc123456789   # skip detection, use this AMI
+ *   pnpm burstgrid setup --secret-source terraform # legacy: write secrets to tfvars
+ *   pnpm burstgrid setup --force             # overwrite existing terraform.tfvars
+ *   pnpm burstgrid setup --domain burstgrid.example.com --zone-id Z0123456789  # HTTPS webhook (ALB + ACM)
+ *   pnpm burstgrid setup --allow-http         # trial only: plain-HTTP webhook, no domain needed
  */
 
 import { spawnSync } from 'node:child_process';
@@ -306,51 +306,10 @@ fs.writeFileSync(out, [
 ].join('\n'), 'utf-8');
 
 console.log(`\n  Wrote ${path.relative(root, out)}\n`);
-console.log('Next steps:');
+console.log('Next: run `pnpm burstgrid up`. It picks up from here: copies the published VM images to');
+console.log(`S3 (s3://${bucket}), creates the GitHub App in one browser click, checks your vCPU quota,`);
+console.log('deploys, and points the App\'s webhook at the scheduler.');
 console.log('');
-console.log('  1. Request AWS vCPU quota increase (required for running multiple workers):');
-console.log(`       https://${resolvedRegion}.console.aws.amazon.com/servicequotas/home/services/ec2/quotas`);
-console.log('       Search "Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances"');
-console.log('       Each c6g.metal worker uses 64 vCPUs. Default account limit is often 32-64.');
-console.log('       Also request "All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests".');
-console.log('');
-console.log('  2. Build rootfs images and upload to S3 (run on an ARM64 host with Docker):');
-console.log('       # Default rootfs — for standard CI jobs:');
-console.log('       ./scripts/build-rootfs.sh rootfs/template/Dockerfile /tmp/rootfs-arm64.img 4G arm64 --compress');
-console.log(`       aws s3 cp /tmp/rootfs-arm64.img.gz s3://${bucket}/rootfs-arm64.img.gz`);
-console.log('       # Docker-heavy rootfs — for jobs with Docker-in-Docker, databases, etc.:');
-console.log('       ./scripts/build-rootfs.sh rootfs/ubuntu-docker/Dockerfile /tmp/rootfs-arm64-ubuntu-docker.img 16G arm64 --compress');
-console.log(`       aws s3 cp /tmp/rootfs-arm64-ubuntu-docker.img.gz s3://${bucket}/rootfs-arm64-ubuntu-docker.img.gz`);
-console.log('       # Download the Firecracker-compatible ARM64 kernel:');
-console.log(`       curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/aarch64/vmlinux-6.1.102 -o /tmp/vmlinux-aarch64`);
-console.log(`       aws s3 cp /tmp/vmlinux-aarch64 s3://${bucket}/vmlinux-aarch64`);
-if (x86AmiId) {
-  console.log('       # x86_64 fleets (amd64 / DinD jobs) — build on any Linux host with Docker, or use `burstgrid up --build-images --arch both`:');
-  console.log('       ./scripts/build-rootfs.sh rootfs/template/Dockerfile /tmp/rootfs-x86_64.img 4G amd64 --compress');
-  console.log(`       aws s3 cp /tmp/rootfs-x86_64.img.gz s3://${bucket}/rootfs-x86_64.img.gz`);
-  console.log(`       curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/x86_64/vmlinux-6.1.102 -o /tmp/vmlinux-x86_64`);
-  console.log(`       aws s3 cp /tmp/vmlinux-x86_64 s3://${bucket}/vmlinux-x86_64`);
-}
-console.log('');
-console.log('  3. Bake a worker AMI (recommended default — workers boot ready, no S3 download):');
-console.log('       npx burstgrid bake-ami --source-ami <stock-ubuntu-ami>');
-console.log('       # writes the baked AMI ID into worker_ami below automatically.');
-console.log('       # Skip this step to fall back to downloading rootfs/vmlinux from S3 at boot (slower, still supported).');
-console.log('');
-console.log('  4. Set GitHub credentials (choose one):');
-console.log('       GitHub App (recommended):  export GITHUB_APP_ID=<id> GITHUB_PRIVATE_KEY_PATH=<path>');
-console.log('       Personal access token:     export GITHUB_TOKEN=<token>  (fine-grained, repo scope)');
-console.log('');
-console.log('  5. Deploy infrastructure:');
-console.log('       npx burstgrid deploy');
-console.log('');
-console.log('  6. Populate burstgrid.config.yaml with the new launch template IDs:');
-console.log('       npx burstgrid init');
-console.log('');
-console.log('  7. Register GitHub webhook:');
-console.log('       GitHub repo → Settings → Webhooks → Add webhook');
-console.log(`       Payload URL:   http://<scheduler-ip>:8080/webhook`);
-console.log('       Content type:  application/json');
-console.log(`       Secret:        ${secretSource === 'ssm' ? '<value in SSM /burstgrid/webhook-secret>' : '<webhook_secret from deploy/terraform/terraform.tfvars>'}`);
-console.log('       Events:        select "Workflow jobs" (workflow_job)');
+console.log('Doing it by hand instead: `burstgrid github-app`, `burstgrid deploy`, `burstgrid init`, then');
+console.log('`burstgrid github-app --set-webhook "$(terraform -chdir=deploy/terraform output -raw github_webhook_url)"`.');
 console.log('');

@@ -57,7 +57,7 @@ if (!sourceAmi) {
 if (!bucket) {
   bail(
     'Could not determine S3 bucket.',
-    '  Pass --bucket <name>, set BURSTGRID_S3_BUCKET, or run `npx burstgrid setup` first.',
+    '  Pass --bucket <name>, set BURSTGRID_S3_BUCKET, or run `pnpm burstgrid setup` first.',
   );
 }
 
@@ -116,4 +116,4 @@ if (fs.existsSync(tfvarsPath)) {
 } else {
   console.log(`\n[bake-ami] Baked ${amiId} — no terraform.tfvars found, set ${tfvarsKey} manually.`);
 }
-console.log('[bake-ami] Run `npx burstgrid deploy` to roll it out.\n');
+console.log('[bake-ami] Run `pnpm burstgrid deploy` to roll it out.\n');

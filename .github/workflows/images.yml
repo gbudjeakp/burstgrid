@@ -1,0 +1,119 @@
+# Builds the VM images, boot-tests them in Firecracker and publishes them to the `vm-images` release,
+# where `burstgrid up` downloads them. Weekly, so images pick up security updates and the newest
+# Node/Python/Go releases, and whenever the image definitions change.
+name: VM images
+
+on:
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'rootfs/**'
+      - 'scripts/vm-init.sh'
+      - 'scripts/build-rootfs.sh'
+      - 'scripts/burstgrid-debug.sh'
+      - 'scripts/burstgrid-continue.sh'
+      - 'scripts/boot-test.sh'
+      - 'scripts/install-worker.sh'
+      - 'src/**'
+      - 'bin/worker-agent.ts'
+      - '.github/workflows/images.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-images
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [minimal, full]
+        arch: [amd64, arm64]
+        include:
+          - variant: minimal
+            dockerfile: rootfs/ubuntu-docker/Dockerfile
+            size: 4G
+          - variant: full
+            dockerfile: rootfs/ubuntu-full/Dockerfile
+            size: 16G
+          - arch: amd64
+            runner: ubuntu-24.04
+            label: x86_64
+            fc_arch: x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            label: arm64
+            fc_arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Build image
+        run: ./scripts/build-rootfs.sh ${{ matrix.dockerfile }} "$RUNNER_TEMP/rootfs-${{ matrix.variant }}-${{ matrix.label }}.img" ${{ matrix.size }} ${{ matrix.arch }} --compress
+
+      - name: Boot test
+        run: |
+          sudo chmod 666 /dev/kvm
+          ./scripts/boot-test.sh "$RUNNER_TEMP/rootfs-${{ matrix.variant }}-${{ matrix.label }}.img" ${{ matrix.fc_arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-${{ matrix.variant }}-${{ matrix.label }}
+          path: ${{ runner.temp }}/rootfs-${{ matrix.variant }}-${{ matrix.label }}.img.gz
+          compression-level: 0
+          retention-days: 3
+
+  # The worker agent as one file, for hosts outside AWS (scripts/install-worker.sh).
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-agent
+          path: dist/worker-agent.mjs
+          retention-days: 3
+
+  publish:
+    needs: [build, bundle]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: images
+          merge-multiple: true
+
+      - name: Publish to the vm-images release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd images
+          sha256sum *.img.gz worker-agent.mjs > SHA256SUMS
+          if ! gh release view vm-images >/dev/null 2>&1; then
+            gh release create vm-images --title "VM images" --latest=false \
+              --notes "Firecracker VM images for BurstGrid workers, rebuilt weekly. \`burstgrid up\` downloads these."
+          fi
+          gh release upload vm-images *.img.gz worker-agent.mjs SHA256SUMS --clobber
+          gh release edit vm-images --notes "Firecracker VM images for BurstGrid workers, rebuilt weekly. \`burstgrid up\` downloads these. Last built $(date -u +%Y-%m-%d) from ${GITHUB_SHA::7}."

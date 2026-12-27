@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import type { WorkerRegistration, WorkerHeartbeat, JobAssignment, Job } from '../types/index.js';
-import { vmSizeFromLabels } from '../types/index.js';
+import { jobVmSize } from '../types/index.js';
 import type { WorkerSnapshot } from '../backends/types.js';
 import { logEvent } from '../telemetry/index.js';
 import { normalizeLabel, requiredLabels, type LabelMatching } from './labels.js';
@@ -127,7 +127,7 @@ export class WorkerPool implements FleetView {
   private inflightUsage(workerId: string): { slots: number; vcpus: number; memoryMiB: number } {
     const used = { slots: 0, vcpus: 0, memoryMiB: 0 };
     for (const job of this.inflightJobs.get(workerId)?.values() ?? []) {
-      const d = vmSizeFromLabels(job.labels);
+      const d = jobVmSize(job);
       used.slots++;
       used.vcpus += d.vcpus;
       used.memoryMiB += d.memoryMiB;
@@ -156,7 +156,7 @@ export class WorkerPool implements FleetView {
     }
     const w = this.workers.get(workerId);
     // Workers report a job's end only after tearing it down, so its capacity is free right now.
-    if (job) this.unhold(workerId, vmSizeFromLabels(job.labels));
+    if (job) this.unhold(workerId, jobVmSize(job));
     // Start idle timer when the last job on this worker finishes
     if (w && this.inflightJobs.get(workerId)?.size === 0 && w.idleSince === null) {
       w.idleSince = Date.now();

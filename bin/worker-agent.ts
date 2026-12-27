@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { WorkerAgent } from '../src/worker/agent.js';
-import { detectCapabilities, detectWorkerId } from '../src/worker/detect.js';
+import { detectCapabilities, detectWorkerId, kvmProblem } from '../src/worker/detect.js';
 import { loadConfig } from '../src/config/index.js';
 import { startWorkerHealthServer } from '../src/worker/health.js';
 import { initTelemetry, logEvent } from '../src/telemetry/index.js';
@@ -40,9 +40,10 @@ const {
   // Run Firecracker through jailer (chroot + dropped-privilege uid/gid). Requires the
   // jailer binary + a writable chroot base dir on the host. Default: false.
   BURSTGRID_USE_JAILER,
-  // SSH public key injected into every VM for debug access; requires sshd in the rootfs image.
-  // No host port is opened — the guest is only reachable from this worker host itself.
+  // SSH key let into burstgrid:debug jobs' VMs (every VM with BURSTGRID_SSH_ALL_JOBS=true). No host port
+  // is opened: the guest is only reachable from this worker host itself.
   BURSTGRID_SSH_PUBLIC_KEY,
+  BURSTGRID_SSH_ALL_JOBS,
 } = process.env;
 
 const cpuCount = os.cpus().length;
@@ -78,6 +79,14 @@ if (BURSTGRID_WORKER_TOKEN && BURSTGRID_SCHEDULER_URL.startsWith('http://') && !
   logEvent('worker-agent', 'warn', 'BURSTGRID_SCHEDULER_URL is plain http:// to a public address: the worker token travels unencrypted. Put the scheduler behind HTTPS (scheduler_certificate_arn).');
 }
 
+if (BURSTGRID_MODE === 'firecracker') {
+  const problem = kvmProblem();
+  if (problem) {
+    console.error(`[worker] cannot start microVMs: ${problem}`);
+    process.exit(1);
+  }
+}
+
 const agent = new WorkerAgent({
   schedulerUrl: BURSTGRID_SCHEDULER_URL,
   workerId,
@@ -102,6 +111,7 @@ const agent = new WorkerAgent({
   workerToken: BURSTGRID_WORKER_TOKEN,
   useJailer: BURSTGRID_USE_JAILER === 'true',
   sshPublicKey: BURSTGRID_SSH_PUBLIC_KEY,
+  sshAllJobs: BURSTGRID_SSH_ALL_JOBS === 'true',
   runnerIdleTimeoutMs: (cfg.worker?.runnerIdleTimeoutSec ?? 600) * 1_000,
 });
 

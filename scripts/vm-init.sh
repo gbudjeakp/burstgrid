@@ -64,6 +64,7 @@ AWS_CREDS_TOKEN="$(extract AWS_CREDS_TOKEN)"
 AWS_REGION="$(extract AWS_REGION)"
 ACTIONS_RESULTS_URL="$(extract ACTIONS_RESULTS_URL)"
 SSH_PUBKEY="$(extract SSH_PUBKEY_B64)"
+DEBUG_TARGET="$(extract DEBUG_TARGET)"
 MMDS_MODE="$(extract MMDS_MODE)"
 ACTIONS_CACHE_URL="$(extract ACTIONS_CACHE_URL)"
 ACTIONS_RUNTIME_URL="$(extract ACTIONS_RUNTIME_URL)"
@@ -100,6 +101,7 @@ if [ "$MMDS_MODE" = "1" ]; then
   ACTIONS_RUNTIME_URL="$(mmds_get actions-runtime-url)"
   ACTIONS_RUNTIME_TOKEN="$(mmds_get actions-runtime-token)"
   SSH_PUBKEY="$(mmds_get ssh-public-key-b64)"
+  DEBUG_TARGET="$(mmds_get debug-target)"
   DNS_SERVERS="$(mmds_get dns-servers)"
   GUEST_ENV="$(mmds_get guest-env)"
   AWS_CREDS_URI="$(mmds_get aws-creds-uri)"
@@ -135,19 +137,40 @@ if [ -n "$GUEST_ENV" ]; then
   done
 fi
 
-# ── Optional: debug SSH access ─────────────────────────────────────────────────
-# No inbound port is opened on the host for this — the guest is only reachable
-# from the worker host itself over its private /30 (GUEST_IP), which an operator
-# already reaches via SSM. sshd only starts if both a key was provided and the
-# rootfs image actually has sshd installed (most CI images won't).
+# ── Optional: debug SSH access (burstgrid:debug jobs) ──────────────────────────
+# No inbound port is opened on the host for this: the guest is only reachable from
+# the worker host itself over its private /30 (GUEST_IP), which `burstgrid ssh` reaches
+# through SSM. sshd only starts if a key was provided and the image has sshd.
+mkdir -p /run/burstgrid
 if [ -n "$SSH_PUBKEY" ] && command -v sshd >/dev/null 2>&1; then
-  mkdir -p /root/.ssh
-  echo "$SSH_PUBKEY" | base64 -d > /root/.ssh/authorized_keys
+  mkdir -p /root/.ssh /run/sshd
+  { echo "$SSH_PUBKEY" | base64 -d; echo; } > /root/.ssh/authorized_keys
   chmod 700 /root/.ssh
   chmod 600 /root/.ssh/authorized_keys
-  mkdir -p /run/sshd
-  /usr/sbin/sshd
+  # A fresh host key per VM (ed25519 only: instant, where RSA can take a second).
+  rm -f /etc/ssh/ssh_host_*
+  ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+  "$(command -v sshd)" -o HostKey=/etc/ssh/ssh_host_ed25519_key -o PasswordAuthentication=no \
+    -o KbdInteractiveAuthentication=no -o PermitRootLogin=prohibit-password
+  echo "${DEBUG_TARGET}" > /run/burstgrid/debug-target
+  echo "${GUEST_IP}" > /run/burstgrid/guest-ip
+  # Sessions start in the job's directory with its environment (saved by burstgrid-debug).
+  cat > /etc/profile.d/burstgrid-debug.sh <<'PROFILE'
+if [ -f /run/burstgrid/job.env ]; then
+  . /run/burstgrid/job.env 2>/dev/null
+  cd "$(cat /run/burstgrid/job.cwd 2>/dev/null || echo /root)" 2>/dev/null
+fi
+echo
+echo "  BurstGrid debug session. This VM is deleted when the job ends."
+if [ -f /run/burstgrid/waiting ]; then
+  echo "  The job is paused at burstgrid-debug. Run burstgrid-continue to let it carry on."
+fi
+echo
+PROFILE
   echo "[init] sshd started for debug access at ${GUEST_IP:-unknown}"
+elif [ -n "$SSH_PUBKEY" ]; then
+  echo "no sshd in this VM image" > /run/burstgrid/debug-off
+  echo "[init] WARN: SSH key given but this image has no sshd; add openssh-server to it" >&2
 fi
 
 # ── Optional: configure Docker registry mirror ────────────────────────────────

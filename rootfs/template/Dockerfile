@@ -37,11 +37,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git git-lfs \
     procps \
     libicu-dev libssl-dev \
+    # openssh-server: only started for burstgrid:debug jobs (see vm-init.sh)
+    openssh-server \
     # TODO: add your packages here, e.g.:
     # python3 python3-pip \
     # build-essential \
     # jq unzip zip \
- && rm -rf /var/lib/apt/lists/*
+ && rm -rf /var/lib/apt/lists/* \
+ # Host keys are made fresh in each VM; baked ones would be shared by every VM from this image.
+ && rm -f /etc/ssh/ssh_host_*
 
 # ── 3. (Optional) Docker daemon ───────────────────────────────────────────────
 # Uncomment this block if your jobs use `docker build`, `docker run`, etc.
@@ -86,7 +90,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ── 6. GitHub Actions runner ──────────────────────────────────────────────────
 # Required. The runner binary handles communication with GitHub.
 # Pin RUNNER_VERSION to a known-good release.
-ARG RUNNER_VERSION=2.319.1
+ARG RUNNER_VERSION=2.339.1
 # TARGETARCH is injected by build-rootfs.sh (amd64 or arm64); map to runner arch naming.
 ARG TARGETARCH=amd64
 RUN RUNNER_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x64") \

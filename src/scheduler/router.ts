@@ -1,13 +1,14 @@
 import type { JobQueue } from './queue.js';
 import { TIER_PRIORITY } from './queue.js';
 import type { WorkerPool } from './worker-pool.js';
-import { ExecutionTier, vmSizeFromLabels } from '../types/index.js';
+import { ExecutionTier, jobVmSize } from '../types/index.js';
 import type { Job, JobAssignment } from '../types/index.js';
 import { recordJobDispatched, addJobSpanEvent, logEvent } from '../telemetry/index.js';
 import type { IJobHistoryBackend } from '../backends/types.js';
 import type { ClaimRequest, RedisQueueBackend } from '../backends/redis.js';
 import type { JobMetaCache } from './job-meta-cache.js';
 import { orderForPacking } from './packing.js';
+import { debugUser } from './labels.js';
 
 const STALE_JOB_WARN_MS = 10 * 60 * 1_000;
 /** Above this backlog, a burst of new jobs shares one dispatch pass instead of triggering one each. */
@@ -258,7 +259,7 @@ export class Router {
     const ordered = orderForPacking(
       batch, now, this.packing.agingMs ?? 60_000,
       j => tierRank.get(j.tier) ?? TIER_PRIORITY.length,
-      j => vmSizeFromLabels(j.labels),
+      j => jobVmSize(j),
     );
     const reserveAfterMs = this.packing.reserveAfterMs ?? 30_000;
     // Capacity only shrinks during a pass, so once a shape fails every later job of that shape fails too.
@@ -268,7 +269,7 @@ export class Router {
     const placedPerRepo = new Map<string, number>();
 
     for (const job of ordered) {
-      const { vcpus, memoryMiB } = vmSizeFromLabels(job.labels);
+      const { vcpus, memoryMiB } = jobVmSize(job);
 
       // Per-repo concurrency limit — hold the job in queue until a slot opens. With several replicas
       // this only counts local jobs; the Redis claim enforces the limit across all of them.
@@ -319,6 +320,7 @@ export class Router {
           vcpus,
           memoryMiB,
           registryMirror: mirrorLabel?.slice('extras=docker-mirror='.length),
+          debugUser: job.debugUser ?? debugUser(job.labels),
         },
       });
     }

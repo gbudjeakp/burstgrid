@@ -9,7 +9,7 @@ import type { FleetView, WorkerPool } from '../scheduler/worker-pool.js';
 import type { ClusterCoordinator } from '../scheduler/cluster.js';
 import { normalizeLabel } from '../scheduler/labels.js';
 import type { JobQueue } from '../scheduler/queue.js';
-import { VM_SIZES, vmSizeFromLabels, type Job } from '../types/index.js';
+import { VM_SIZES, jobVmSize, vmSizeFromLabels, type Job } from '../types/index.js';
 import { logEvent, recordWorkerLaunchFailure } from '../telemetry/index.js';
 import {
   dominantSize, hasAll, placeOnSimHosts,
@@ -327,7 +327,7 @@ export class Autoscaler {
     }
     const policy = this.view.packingPolicy;
     const demands: PlaceableDemand[] = pendingJobs
-      .map(j => ({ ...vmSizeFromLabels(j.labels), capLabels: this.view.requiredLabels(j.labels) }))
+      .map(j => ({ ...jobVmSize(j), capLabels: this.view.requiredLabels(j.labels) }))
       .sort((a, b) => dominantSize(b) - dominantSize(a));
 
     const hosts = this.view.placementHosts();

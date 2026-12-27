@@ -6,6 +6,8 @@ import path from 'node:path';
 import { mintCacheToken } from './cache-server.js';
 import { mintCredentialsToken } from './credentials-server.js';
 import { recordVmBootDuration, recordVmResourceUsage, logVmLine, logEvent } from '../telemetry/index.js';
+import type { JobUsage } from '../types/index.js';
+import { UsageTracker } from './usage.js';
 
 /** Performance contract: Firecracker microVMs should boot within this window. */
 export const VM_BOOT_TARGET_MS = 150;
@@ -78,6 +80,8 @@ export interface VMConfig {
    * the boot args since the kernel cmdline parser splits on spaces.
    */
   sshPublicKey?: string;
+  /** `<instance-id>,<region>,<job-id>`: lets the guest print how to connect. */
+  debugTarget?: string;
   /** Stop the VM if its runner is registered but gets no job for this long. 0 or unset = never. */
   runnerIdleTimeoutMs?: number;
 }
@@ -110,6 +114,7 @@ export class FirecrackerVM {
   private readonly jailed: boolean;
   private readonly chrootDir: string | null;
   private resourceSampleTimer: NodeJS.Timeout | null = null;
+  private usageTracker: UsageTracker | null = null;
   private idleTimer: NodeJS.Timeout | null = null;
   private gotJob = false;
   private idledOut = false;
@@ -329,8 +334,9 @@ export class FirecrackerVM {
   }
 
   /**
-   * Samples this VM's own Firecracker process from /proc every 15s so an operator can see
-   * per-VM CPU/memory in Grafana, not just the whole-host aggregate from hostmetrics.
+   * Samples this VM every 5s from the host: CPU from the Firecracker process in /proc, memory
+   * from the guest kernel through the balloon device (falling back to the process's resident
+   * memory). Feeds per-VM gauges for Grafana and the job's usage summary.
    */
   private startResourceSampling(): void {
     const pid = this.proc?.pid;
@@ -338,6 +344,8 @@ export class FirecrackerVM {
     const attrs = { jobId: this.cfg.jobId ?? this.cfg.vmId, vmId: this.cfg.vmId, workerId: this.cfg.workerId ?? 'unknown' };
     const CLOCK_TICKS_PER_SEC = 100; // USER_HZ — fixed at 100 on every Linux distro we target
     const PAGE_SIZE_BYTES = 4_096;
+    const tracker = new UsageTracker(this.cfg.vcpus, this.cfg.memoryMiB);
+    this.usageTracker = tracker;
     let lastCpuTicks = 0;
     let lastSampleAt = Date.now();
 
@@ -351,23 +359,42 @@ export class FirecrackerVM {
           const cpuTicks = Number(fields[11]) + Number(fields[12]); // utime + stime
           const now = Date.now();
           const elapsedSec = (now - lastSampleAt) / 1000;
-          const cpuPercent = lastCpuTicks > 0 && elapsedSec > 0
+          const first = lastCpuTicks === 0;
+          const cpuPercent = !first && elapsedSec > 0
             ? ((cpuTicks - lastCpuTicks) / CLOCK_TICKS_PER_SEC / elapsedSec) * 100
             : 0;
           lastCpuTicks = cpuTicks;
           lastSampleAt = now;
 
           const statm = await fs.readFile(`/proc/${pid}/statm`, 'utf-8');
-          const rssPages = Number(statm.trim().split(' ')[1]);
+          const rssBytes = Number(statm.trim().split(' ')[1]) * PAGE_SIZE_BYTES;
+          recordVmResourceUsage(attrs, cpuPercent, rssBytes);
 
-          recordVmResourceUsage(attrs, cpuPercent, rssPages * PAGE_SIZE_BYTES);
+          if (first) return; // no CPU baseline yet
+          const guestMiB = await this.guestMemoryUsedMiB();
+          tracker.add(guestMiB === undefined
+            ? { cpu: cpuPercent / 100, memMiB: rssBytes / 1_048_576, memSource: 'rss' }
+            : { cpu: cpuPercent / 100, memMiB: guestMiB, memSource: 'guest' });
         } catch {
           // Process exited between tick and read (or /proc isn't available, e.g. non-Linux dev
           // machine) — shutdown() clears the timer on the next tick either way.
         }
       })();
-    }, 15_000);
+    }, 5_000);
     this.resourceSampleTimer.unref(); // don't keep the worker process alive just for sampling
+  }
+
+  /** Memory the guest has in use, excluding its file cache. Undefined if the guest can't say. */
+  private async guestMemoryUsedMiB(): Promise<number | undefined> {
+    const stats = await this.apiGetJson('/balloon/statistics').catch(() => undefined) as
+      { total_memory?: number; available_memory?: number } | undefined;
+    if (!stats?.total_memory || stats.available_memory === undefined) return undefined;
+    return (stats.total_memory - stats.available_memory) / 1_048_576;
+  }
+
+  /** What the job's VM used, measured so far. Undefined before the first full sample. */
+  usage(): JobUsage | undefined {
+    return this.usageTracker?.summary();
   }
 
   private async configure(): Promise<void> {
@@ -382,7 +409,7 @@ export class FirecrackerVM {
     // Base64 avoids spaces breaking the kernel cmdline's space-delimited tokenizing
     // (an SSH public key looks like "ssh-ed25519 AAAA... comment").
     const sshArg = !useMmds && this.cfg.sshPublicKey
-      ? ` SSH_PUBKEY_B64=${Buffer.from(this.cfg.sshPublicKey).toString('base64')}`
+      ? ` SSH_PUBKEY_B64=${Buffer.from(this.cmdlineKeys(this.cfg.sshPublicKey)).toString('base64')}${this.cfg.debugTarget ? ` DEBUG_TARGET=${this.cfg.debugTarget}` : ''}`
       : '';
 
     if (useMmds) {
@@ -435,6 +462,11 @@ export class FirecrackerVM {
     if (useMmds) {
       await this.apiPut('/mmds/config', { ipv4_address: '169.254.169.254', network_interfaces: ['eth0'] });
     }
+    // Balloon device, never inflated: only there so the guest kernel reports its real memory use
+    // (/balloon/statistics), which the host can't see through the VM's resident memory. Older
+    // Firecracker builds without it still boot.
+    await this.apiPut('/balloon', { amount_mib: 0, deflate_on_oom: true, stats_polling_interval_s: 5 })
+      .catch(err => logEvent('firecracker', 'warn', 'balloon device unavailable; memory usage will be an overestimate', err));
     // Vsock device — guest CID 3; processes inside the VM can reach the host
     // OTel Collector at vsock CID 2 (VMADDR_CID_HOST), port 4317/4318
     await this.apiPut('/vsock', {
@@ -465,6 +497,23 @@ export class FirecrackerVM {
       .join(',');
   }
 
+  /**
+   * The kernel command line holds about 2 KiB in all, so with cmdline secret delivery only as many keys
+   * fit as stay under 1 KiB (an RSA key alone is ~750 bytes once base64'd). MMDS delivery has no limit.
+   */
+  private cmdlineKeys(keys: string): string {
+    const all = keys.split('\n').filter(Boolean);
+    const kept: string[] = [];
+    for (const key of all) {
+      if (Buffer.byteLength([...kept, key].join('\n')) * 4 / 3 > 1_024) break;
+      kept.push(key);
+    }
+    if (kept.length < all.length) {
+      logEvent('firecracker', 'warn', `kernel command line fits ${kept.length} of ${all.length} SSH keys; use MMDS secret delivery for more`);
+    }
+    return kept.join('\n');
+  }
+
   private mmdsMetadata(runnerToken: string, runnerLabels: string): Record<string, string> {
     return {
       'runner-token': runnerToken,
@@ -483,6 +532,7 @@ export class FirecrackerVM {
       'actions-runtime-token': this.cacheToken(),
       'runner-ephemeral': this.cfg.runnerEphemeral ? '1' : '0',
       'ssh-public-key-b64': this.cfg.sshPublicKey ? Buffer.from(this.cfg.sshPublicKey).toString('base64') : '',
+      'debug-target': this.cfg.sshPublicKey ? this.cfg.debugTarget ?? '' : '',
     };
   }
 
@@ -493,6 +543,23 @@ export class FirecrackerVM {
 
   private apiPatch(apiPath: string, body: unknown): Promise<void> {
     return this.apiRequest('PATCH', apiPath, body);
+  }
+
+  private apiGetJson(apiPath: string): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ socketPath: this.sockPath, path: apiPath, method: 'GET' }, res => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { data += chunk; });
+        res.on('end', () => {
+          if ((res.statusCode ?? 500) >= 400) return reject(new Error(`Firecracker ${apiPath} returned ${res.statusCode}`));
+          try { resolve(JSON.parse(data)); } catch (err) { reject(err); }
+        });
+      });
+      req.on('error', reject);
+      req.setTimeout(2_000, () => req.destroy(new Error(`Firecracker ${apiPath} timed out`)));
+      req.end();
+    });
   }
 
   private apiRequest(method: string, apiPath: string, body: unknown): Promise<void> {

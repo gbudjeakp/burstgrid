@@ -18,6 +18,7 @@ vi.mock('../slot.js', () => ({
                     : vi.fn().mockResolvedValue(undefined),
       wait:    vi.fn().mockResolvedValue(undefined),
       destroy: vi.fn().mockResolvedValue(undefined),
+      usage:   vi.fn().mockReturnValue(undefined),
     };
   }),
 }));

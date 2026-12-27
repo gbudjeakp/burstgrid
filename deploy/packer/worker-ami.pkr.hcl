@@ -47,7 +47,7 @@ variable "firecracker_version" {
 }
 variable "runner_version" {
   type    = string
-  default = "2.319.1"
+  default = "2.339.1"
 }
 variable "otelcol_version" {
   description = "OpenTelemetry Collector Contrib version embedded in the worker AMI"

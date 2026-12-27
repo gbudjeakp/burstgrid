@@ -19,6 +19,10 @@ Commands:
   doctor    Preflight hardening, observability, and spot blast-radius checks
   init      Scaffold burstgrid.config.yaml from live AWS resources
   validate  Parse and validate an existing burstgrid.config.yaml
+  github-app Create BurstGrid's GitHub App in one click (up runs this)
+  sizes     What burstgrid:size=auto has learned, per job
+  ssh       SSH into a burstgrid:debug job's VM (through SSM; no open ports)
+  migrate   Point workflows on ubuntu-latest (and other hosted Linux images) at BurstGrid
 
 Run \`burstgrid <command> --help\` for command-specific options.
 `.trim();
@@ -67,6 +71,18 @@ switch (cmd) {
     break;
   case 'init':
     await import(path.join(__dirname, `init${ext}`));
+    break;
+  case 'github-app':
+    await import(path.join(__dirname, `github-app${ext}`));
+    break;
+  case 'sizes':
+    await import(path.join(__dirname, `sizes${ext}`));
+    break;
+  case 'ssh':
+    await import(path.join(__dirname, `ssh${ext}`));
+    break;
+  case 'migrate':
+    await import(path.join(__dirname, `migrate${ext}`));
     break;
   case 'validate':
     await import(path.join(__dirname, `validate${ext}`));

@@ -11,6 +11,7 @@
  *   --name   <name>   Image name (default: parent directory of Dockerfile)
  *   --out    <path>   Output .img path (default: $TMPDIR/burstgrid-images/<name>.img)
  *   --size   <size>   Image size, e.g. 2G, 4G (default: 2G)
+ *   --arch   <arch>   amd64 or arm64 (default: this machine's)
  *   --push            Upload to S3 after build
  *   --bucket <name>   S3 bucket (falls back to BURSTGRID_S3_BUCKET or terraform.tfvars)
  *   --prefix <key>    S3 key prefix (default: rootfs/)
@@ -36,7 +37,7 @@ function opt(name: string): string | undefined {
 const positional = args.filter(a => !a.startsWith('-') && args[args.indexOf(a) - 1] !== '--name'
   && args[args.indexOf(a) - 1] !== '--out' && args[args.indexOf(a) - 1] !== '--size'
   && args[args.indexOf(a) - 1] !== '--bucket' && args[args.indexOf(a) - 1] !== '--prefix'
-  && args[args.indexOf(a) - 1] !== '--region');
+  && args[args.indexOf(a) - 1] !== '--region' && args[args.indexOf(a) - 1] !== '--arch');
 
 const dockerfilePath = positional[0];
 if (!dockerfilePath) {
@@ -53,6 +54,12 @@ const push   = flag('push');
 const name   = opt('name') ?? resolveImageName(dockerfilePath);
 const out    = resolveOutputPath(name, opt('out'));
 const size   = opt('size') ?? '2G';
+// The build script defaults to arm64; without this, an x86 machine got an image its hosts can't boot.
+const arch   = opt('arch') ?? (process.arch === 'arm64' ? 'arm64' : 'amd64');
+if (!['amd64', 'arm64'].includes(arch)) {
+  console.error('[build] --arch must be amd64 or arm64');
+  process.exit(1);
+}
 const prefix = opt('prefix') ?? 'rootfs/';
 const region = opt('region') ?? regionFromTfvars(path.join(root, 'deploy', 'terraform')) ?? process.env.AWS_REGION ?? process.env.AWS_DEFAULT_REGION ?? 'us-east-1';
 const bucket = push
@@ -67,7 +74,7 @@ if (push && !bucket) {
   process.exit(1);
 }
 
-console.log(`[build] image=${name} size=${size}${push ? ` bucket=${bucket} prefix=${prefix}` : ''}`);
+console.log(`[build] image=${name} arch=${arch} size=${size}${push ? ` bucket=${bucket} prefix=${prefix}` : ''}`);
 if (dryRun) console.log('[build] dry-run — no changes will be made');
 
 // ── Preflight checks ──────────────────────────────────────────────────────────
@@ -106,7 +113,7 @@ if (push && !toolAvailable('aws')) {
 console.log(`[build] Building Docker image from ${dockerfilePath}…`);
 if (!dryRun) {
   fs.mkdirSync(path.dirname(out), { recursive: true });
-  const result = spawnSync('bash', [buildScript, dockerfilePath, out, size], {
+  const result = spawnSync('bash', [buildScript, dockerfilePath, out, size, arch], {
     stdio: 'inherit',
     cwd: root,
   });

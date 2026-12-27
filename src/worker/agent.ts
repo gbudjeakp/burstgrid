@@ -1,7 +1,8 @@
-import type { JobAssignment, JobStatus, WorkerHeartbeat, WorkerRegistration, JobUpdate, RootfsImage } from '../types/index.js';
+import type { JobAssignment, JobStatus, JobUsage, WorkerHeartbeat, WorkerRegistration, JobUpdate, RootfsImage } from '../types/index.js';
 import { JobStatus as Status } from '../types/index.js';
 import { Slot, type SlotMode } from './slot.js';
 import { CacheServer } from './cache-server.js';
+import { debugKeys, debugTarget } from './debug.js';
 import { CredentialsServer, CREDENTIALS_HOST, CREDENTIALS_PATH } from './credentials-server.js';
 import { SnapshotPool } from './snapshot-pool.js';
 import { recordJobDuration, logEvent } from '../telemetry/index.js';
@@ -40,7 +41,7 @@ export interface AgentConfig {
   /** Shared secret for authenticating to the scheduler. Set BURSTGRID_WORKER_TOKEN on both sides. */
   workerToken?: string;
   /** S3-backed Actions cache. When set, a CacheServer starts and ACTIONS_CACHE_URL is injected into VMs. */
-  s3Cache?: { bucketName: string; region?: string; keyPrefix?: string };
+  s3Cache?: { bucketName: string; region?: string; keyPrefix?: string; localDir?: string; localMaxGiB?: number };
   /** Opt-in AWS credentials broker for guests (firecracker mode). See CredentialsServer. */
   guestAws?: { roleArn: string; region?: string; durationSeconds?: number };
   cacheResultsUrl?: string;
@@ -50,6 +51,8 @@ export interface AgentConfig {
   useJailer?: boolean;
   /** SSH public key injected for debug access into every VM this worker boots; requires sshd in the rootfs image. */
   sshPublicKey?: string;
+  /** Let sshPublicKey into every VM, not only burstgrid:debug jobs. */
+  sshAllJobs?: boolean;
   /** Shut a VM down if GitHub gives its runner no job for this long, e.g. the job was cancelled. 0 = never. */
   runnerIdleTimeoutMs?: number;
 }
@@ -61,6 +64,7 @@ export class WorkerAgent {
   private registered = false;
   private streamConnected = false;
   private cacheServer: CacheServer | null = null;
+  private ec2InstanceId: string | undefined;
   private credentialsServer: CredentialsServer | null = null;
   private snapshotPool: SnapshotPool | null = null;
   // Each index maps to an isolated runner directory; pop on acquire, push on release.
@@ -75,8 +79,12 @@ export class WorkerAgent {
 
   async run(signal: AbortSignal): Promise<void> {
     if (this.cfg.s3Cache) {
+      const { localDir, localMaxGiB, ...s3 } = this.cfg.s3Cache;
+      const localOn = localMaxGiB !== 0 && (localDir !== undefined || (this.cfg.mode ?? 'firecracker') === 'firecracker');
       this.cacheServer = new CacheServer({
-        ...this.cfg.s3Cache,
+        ...s3,
+        localDir: localOn ? localDir ?? '/var/lib/burstgrid/actions-cache' : undefined,
+        localMaxBytes: (localMaxGiB ?? 50) * 1_073_741_824,
         workerToken: this.cfg.workerToken ?? '',
         host: (this.cfg.mode ?? 'firecracker') === 'firecracker' ? '0.0.0.0' : undefined,
       });
@@ -123,7 +131,7 @@ export class WorkerAgent {
     const reg: WorkerRegistration = {
       workerId: this.cfg.workerId,
       instanceId: this.cfg.workerId,
-      ec2InstanceId: await imdsGet('instance-id'),
+      ec2InstanceId: this.ec2InstanceId = await imdsGet('instance-id'),
       fleet: this.cfg.fleet,
       region: process.env.AWS_REGION ?? 'us-east-1',
       availabilityZone: process.env.AWS_AZ ?? '',
@@ -218,8 +226,11 @@ export class WorkerAgent {
     this.usedVcpus += job.vcpus;
     this.usedMemoryMiB += job.memoryMiB;
     const slotIndex = this.freeSlotIndices.pop() ?? 0;
+    const sshKeys = await debugKeys({ debugUser: job.debugUser, workerKey: this.cfg.sshPublicKey, allJobs: this.cfg.sshAllJobs });
     const slot = new Slot({
       jobId: job.jobId,
+      vcpus: job.vcpus,
+      memoryMiB: job.memoryMiB,
       mode: this.cfg.mode ?? 'firecracker',
       vmImagePath: this.cfg.vmImagePath,
       kernelPath: this.cfg.kernelPath,
@@ -241,13 +252,15 @@ export class WorkerAgent {
       runnerUrl: job.runnerUrl,
       slotIndex,
       useJailer: this.cfg.useJailer,
-      sshPublicKey: this.cfg.sshPublicKey,
+      sshPublicKey: sshKeys,
+      debugTarget: sshKeys ? debugTarget(this.ec2InstanceId, process.env.AWS_REGION ?? 'us-east-1', job.jobId) : undefined,
       runnerIdleTimeoutMs: this.cfg.runnerIdleTimeoutMs,
     });
 
     let outcome = Status.Completed;
     let error: string | undefined;
     let reported: Promise<void> | undefined;
+    let usage: JobUsage | undefined;
     try {
       await slot.start(job.runnerToken, job.labels, job.jitConfig);
       reported = this.reportStatus(job.jobId, Status.Running);
@@ -256,6 +269,7 @@ export class WorkerAgent {
       outcome = Status.Failed;
       error = String(err);
     } finally {
+      try { usage = slot.usage(); } catch { /* measurement must never block cleanup */ }
       await slot.destroy().catch(err => logEvent('agent', 'warn', 'slot cleanup error', err));
       this.freeSlotIndices.push(slotIndex);
       this.runningJobs.delete(job.jobId);
@@ -266,7 +280,7 @@ export class WorkerAgent {
     }
     // Last, because the scheduler reuses the capacity as soon as it hears the job is over.
     await reported; // keep reports in order
-    await this.reportStatus(job.jobId, outcome, error);
+    await this.reportStatus(job.jobId, outcome, error, usage);
   }
 
   /** Notify the scheduler to immediately requeue all inflight jobs for this worker. */
@@ -276,8 +290,8 @@ export class WorkerAgent {
     );
   }
 
-  private async reportStatus(jobId: string, status: JobStatus, error?: string): Promise<void> {
-    const body: JobUpdate = { jobId, workerId: this.cfg.workerId, status, error };
+  private async reportStatus(jobId: string, status: JobStatus, error?: string, usage?: JobUsage): Promise<void> {
+    const body: JobUpdate = { jobId, workerId: this.cfg.workerId, status, error, usage };
     // A lost report leaves the job looking alive, so ride out a scheduler restart or failover.
     for (let attempt = 1; ; attempt++) {
       try {

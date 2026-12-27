@@ -12,6 +12,8 @@ import type { IJobHistoryBackend } from '../backends/types.js';
 import { recordJobOutcome, addJobSpanEvent, endJobSpan } from '../telemetry/index.js';
 import { unmarkProvisioned } from '../github/probe.js';
 import { insecureDevMode } from '../config/security.js';
+import type { JobSizer } from './sizing.js';
+import { exportToRunRight, type RunRightConfig } from './runright.js';
 
 const MAX_RESOURCE = 16_777_216;
 const workerIdSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
@@ -41,10 +43,26 @@ const HeartbeatSchema = z.object({
   jobIds: z.array(z.string().max(128)).max(4_096).optional(),
 });
 
+const vcpuAmount = z.number().finite().min(0).max(4_096);
+const mibAmount = z.number().finite().min(0).max(MAX_RESOURCE);
+const UsageSchema = z.object({
+  vcpus: z.number().int().positive().max(4_096),
+  memoryMiB: z.number().int().positive().max(MAX_RESOURCE),
+  durationSeconds: z.number().finite().min(0).max(30 * 86_400),
+  samples: z.number().int().positive().max(10_000_000),
+  cpuAvg: vcpuAmount,
+  cpuP95: vcpuAmount,
+  cpuPeak: vcpuAmount,
+  memP95MiB: mibAmount,
+  memPeakMiB: mibAmount,
+  memSource: z.enum(['guest', 'rss']),
+});
+
 const JobUpdateSchema = z.object({
   status: z.nativeEnum(JobStatus),
   workerId: workerIdSchema,
   error: z.string().max(4_000).optional(),
+  usage: UsageSchema.optional(),
 });
 
 /** Returns a check for the worker bearer token. Always false when no token is configured. */
@@ -85,7 +103,13 @@ export function registerSchedulerRoutes(
   pool: WorkerPool,
   queue: JobQueue,
   workerToken = '',
-  opts: { cache?: JobMetaCache; history?: IJobHistoryBackend; isDraining?: () => boolean; cluster?: ClusterCoordinator } = {},
+  opts: {
+    cache?: JobMetaCache; history?: IJobHistoryBackend; isDraining?: () => boolean; cluster?: ClusterCoordinator;
+    /** Records finished jobs' usage for burstgrid:size=auto. */
+    sizer?: JobSizer;
+    /** Also sends that usage to a RunRight Platform server. */
+    runright?: RunRightConfig;
+  } = {},
 ): void {
   const { cluster } = opts;
   const workerAuth = makeWorkerAuth(workerToken);
@@ -176,7 +200,7 @@ export function registerSchedulerRoutes(
         return reply.status(400).send({ error: 'invalid job update' });
       }
       const jobId = req.params.id;
-      const { status, workerId, error } = parsed.data;
+      const { status, workerId, error, usage } = parsed.data;
       const isTerminal = (status as string) === 'completed' || (status as string) === 'failed';
       let meta: Omit<CachedJobMeta, 'cachedAt'> | undefined = opts.cache?.get(jobId);
       if (cluster) {
@@ -206,6 +230,20 @@ export function registerSchedulerRoutes(
           labels:    meta.labels,
           timestamp: new Date(),
         }).catch(err => req.log.error({ err, jobId }, 'history record error'));
+      }
+
+      if (isTerminal && usage && meta && opts.sizer) {
+        const { owner, repo, runId, labels } = meta;
+        void opts.sizer.record(owner, repo, labels, usage)
+          .then(next => {
+            req.log.info({ jobId, owner, repo, usage, nextSize: next }, 'job usage');
+            if (opts.runright) {
+              return exportToRunRight(opts.runright, {
+                jobId, owner, repo, runId, usage, next, status: status === JobStatus.Failed ? 'failed' : 'completed',
+              });
+            }
+          })
+          .catch(err => req.log.warn({ err, jobId }, 'job usage record error'));
       }
 
       if (isTerminal) {
@@ -245,6 +283,9 @@ export function registerSchedulerRoutes(
     totalFreeSlots: pool.totalFreeSlots,
     queuedJobs: queue.depth,
   }));
+
+  // What burstgrid:size=auto has learned: per job, what it used last and the size it picks next.
+  app.get('/v1/sizing', { preHandler }, async () => ({ jobs: await opts.sizer?.report() ?? [] }));
 
   app.get('/health/live',  async (_, reply) => reply.status(200).send({ ok: true }));
   app.get('/health/ready', async (_, reply) => {

@@ -8,6 +8,7 @@ import { openJobSpan } from '../telemetry/index.js';
 import { markProvisioned, unmarkProvisioned, probeRunSoon } from './probe.js';
 import type { Reconciler } from '../scheduler/reconciler.js';
 import { insecureDevMode } from '../config/security.js';
+import { debugUser } from '../scheduler/labels.js';
 
 // Augment Fastify's request type for the rawBody plugin
 declare module 'fastify' {
@@ -20,6 +21,8 @@ interface WorkflowJobEvent {
   action: string;
   workflow_job: { id: number; run_id: number; labels: string[]; conclusion?: string | null; runner_name?: string | null };
   repository: { full_name: string; name: string; owner: { login: string } };
+  /** Who triggered the run. */
+  sender?: { login?: string };
 }
 
 export const DEFAULT_MAX_QUEUE_DEPTH = 20_000;
@@ -111,6 +114,7 @@ export function registerWebhookRoute(
       tokenExpiresAt: token.expiresAt,
       runnerUrl: token.runnerUrl,
       githubJobId,
+      debugUser: debugUser(labels, payload.sender?.login),
     };
 
     try {

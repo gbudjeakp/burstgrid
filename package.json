@@ -4,7 +4,7 @@
   "bin": {
     "burstgrid": "dist/burstgrid.mjs"
   },
-  "description": "CI runner scheduling and execution platform — diversified EC2 worker fleet with Firecracker microVM isolation",
+  "description": "CI runner scheduling and execution platform \u2014 diversified EC2 worker fleet with Firecracker microVM isolation",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@9.0.0",
@@ -12,6 +12,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "burstgrid": "node --import tsx/esm bin/burstgrid.ts",
     "build": "tsup",
     "dev:scheduler": "tsx watch bin/scheduler.ts",
     "dev:agent": "tsx watch bin/worker-agent.ts",

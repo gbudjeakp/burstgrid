@@ -24,6 +24,30 @@ export function normalizeLabel(label: string): string {
   return ALIASES[lower] ?? lower;
 }
 
+/** GitHub usernames: letters, digits and single inner hyphens, at most 39 characters. */
+const GITHUB_LOGIN = /^[a-z\d](?:[a-z\d]|-(?=[a-z\d])){0,38}$/i;
+
+export function isGithubLogin(login: string): boolean {
+  return GITHUB_LOGIN.test(login);
+}
+
+/**
+ * `burstgrid:debug` asks for SSH access to the job's VM. Returns the GitHub user whose public keys are let
+ * in: the one named in `burstgrid:debug=<user>`, else `fallback` (who triggered the run). Undefined when the
+ * job doesn't ask, or the name isn't a valid GitHub login; '' when it asks but names no one.
+ */
+export function debugUser(labels: string[], fallback?: string): string | undefined {
+  for (const label of labels) {
+    const l = label.trim();
+    if (l.toLowerCase() === 'burstgrid:debug') return fallback && isGithubLogin(fallback) ? fallback : '';
+    if (l.toLowerCase().startsWith('burstgrid:debug=')) {
+      const login = l.slice('burstgrid:debug='.length);
+      return isGithubLogin(login) ? login : undefined;
+    }
+  }
+  return undefined;
+}
+
 /** Labels that are instructions to the scheduler, never a property of a host. */
 export function isSchedulerLabel(label: string): boolean {
   const l = label.toLowerCase();
@@ -31,6 +55,7 @@ export function isSchedulerLabel(label: string): boolean {
     || l.startsWith('burstgrid:size=')
     || l.startsWith('burstgrid:image=')
     || l.startsWith('burstgrid:family=')
+    || l === 'burstgrid:debug' || l.startsWith('burstgrid:debug=')
     || l.startsWith('extras=');
 }
 

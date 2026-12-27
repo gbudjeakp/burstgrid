@@ -1,0 +1,51 @@
+# GitHub stops sending jobs to runners that fall too far behind the latest release, and BurstGrid
+# runs the runner with --disableupdate (an update on every ephemeral boot would cost every job
+# time). This keeps the pinned version current: weekly, it opens a PR when a new runner is out.
+name: Runner version
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bump runner version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest="$(gh api repos/actions/runner/releases/latest --jq .tag_name)"
+          latest="${latest#v}"
+          files=(
+            rootfs/template/Dockerfile
+            rootfs/ubuntu-docker/Dockerfile
+            deploy/terraform/modules/worker-fleet/userdata.sh.tpl
+            deploy/packer/worker-ami.pkr.hcl
+          )
+          current="$(grep -oE 'RUNNER_VERSION=[0-9.]+' rootfs/ubuntu-docker/Dockerfile | cut -d= -f2)"
+          if [ "$current" = "$latest" ]; then
+            echo "Runner $current is current."
+            exit 0
+          fi
+          branch="chore/runner-$latest"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "PR branch $branch already exists."
+            exit 0
+          fi
+          sed -i "s/${current//./\\.}/$latest/g" "${files[@]}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -am "chore: bump actions runner to $latest"
+          git push origin "$branch"
+          gh pr create --title "chore: bump actions runner to $latest" \
+            --body "Bumps the pinned GitHub Actions runner from $current to $latest. Rebuild VM images (\`burstgrid build\`) and AMIs (\`burstgrid bake-ami\`) after merging."

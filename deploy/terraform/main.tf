@@ -218,13 +218,14 @@ resource "aws_route53_record" "scheduler" {
 module "scheduler" {
   source = "./modules/scheduler"
 
-  vpc_id              = var.vpc_id
-  certificate_arn     = local.certificate_arn
-  webhook_cidrs       = local.webhook_cidrs
-  internal_subnet_ids = [for s in aws_subnet.worker_private : s.id]
-  subnet_ids          = var.scheduler_subnet_ids
-  ami                 = var.scheduler_ami
-  instance_type       = var.scheduler_instance_type
+  vpc_id                = var.vpc_id
+  certificate_arn       = local.certificate_arn
+  webhook_cidrs         = local.webhook_cidrs
+  external_worker_cidrs = var.external_worker_cidrs
+  internal_subnet_ids   = [for s in aws_subnet.worker_private : s.id]
+  subnet_ids            = var.scheduler_subnet_ids
+  ami                   = var.scheduler_ami
+  instance_type         = var.scheduler_instance_type
   # Same coalesce(x, "") pitfall as above — both args are empty/null when the
   # var is unset (the default, SSM-backed path), which coalesce() treats as an error.
   webhook_secret               = var.github_webhook_secret != null ? var.github_webhook_secret : ""

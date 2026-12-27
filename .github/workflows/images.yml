@@ -61,8 +61,14 @@ jobs:
       - name: Build image
         run: ./scripts/build-rootfs.sh ${{ matrix.dockerfile }} "$RUNNER_TEMP/rootfs-${{ matrix.variant }}-${{ matrix.label }}.img" ${{ matrix.size }} ${{ matrix.arch }} --compress
 
+      # GitHub's hosted arm64 runners have no /dev/kvm, so those images are built and checked
+      # (check.sh) but not booted here.
       - name: Boot test
         run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "::warning title=Boot test skipped::this runner has no /dev/kvm; the ${{ matrix.label }} image was built and its tools checked, but not booted"
+            exit 0
+          fi
           sudo chmod 666 /dev/kvm
           ./scripts/boot-test.sh "$RUNNER_TEMP/rootfs-${{ matrix.variant }}-${{ matrix.label }}.img" ${{ matrix.fc_arch }}
 

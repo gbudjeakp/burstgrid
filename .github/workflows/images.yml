@@ -16,6 +16,9 @@ on:
       - 'scripts/burstgrid-debug.sh'
       - 'scripts/burstgrid-continue.sh'
       - 'scripts/boot-test.sh'
+      - 'scripts/install-worker.sh'
+      - 'src/**'
+      - 'bin/worker-agent.ts'
       - '.github/workflows/images.yml'
 
 permissions:
@@ -70,8 +73,26 @@ jobs:
           compression-level: 0
           retention-days: 3
 
+  # The worker agent as one file, for hosts outside AWS (scripts/install-worker.sh).
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worker-agent
+          path: dist/worker-agent.mjs
+          retention-days: 3
+
   publish:
-    needs: build
+    needs: [build, bundle]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -89,10 +110,10 @@ jobs:
         run: |
           set -euo pipefail
           cd images
-          sha256sum *.img.gz > SHA256SUMS
+          sha256sum *.img.gz worker-agent.mjs > SHA256SUMS
           if ! gh release view vm-images >/dev/null 2>&1; then
             gh release create vm-images --title "VM images" --latest=false \
               --notes "Firecracker VM images for BurstGrid workers, rebuilt weekly. \`burstgrid up\` downloads these."
           fi
-          gh release upload vm-images *.img.gz SHA256SUMS --clobber
+          gh release upload vm-images *.img.gz worker-agent.mjs SHA256SUMS --clobber
           gh release edit vm-images --notes "Firecracker VM images for BurstGrid workers, rebuilt weekly. \`burstgrid up\` downloads these. Last built $(date -u +%Y-%m-%d) from ${GITHUB_SHA::7}."

@@ -257,6 +257,12 @@ variable "scheduler_domain_name" {
   }
 }
 
+variable "external_worker_cidrs" {
+  description = "Address ranges of worker hosts outside AWS (Hetzner, GCP, DigitalOcean, on-premises) allowed to reach the worker API over the public HTTPS endpoint. Needs scheduler_domain_name (HTTPS). Install those hosts with scripts/install-worker.sh."
+  type        = list(string)
+  default     = []
+}
+
 variable "scheduler_allow_http" {
   description = "Serve the webhook over plain HTTP when no domain/certificate is configured. Payloads are HMAC-signed and IP-restricted but readable on the wire, so leave this false outside of trials."
   type        = bool

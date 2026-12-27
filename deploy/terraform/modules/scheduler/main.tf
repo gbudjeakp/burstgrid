@@ -86,6 +86,13 @@ variable "webhook_cidrs" {
   type = list(string)
 }
 
+# Workers outside AWS (Hetzner, GCP, on-premises) reach the worker API through the public HTTPS listener
+# from these ranges. Empty = the worker API stays inside the VPC.
+variable "external_worker_cidrs" {
+  type    = list(string)
+  default = []
+}
+
 # Private subnets (>=2 AZs) for the internal ALB workers use. Only used when ha_enabled = true.
 variable "internal_subnet_ids" {
   type    = list(string)
@@ -158,6 +165,17 @@ resource "aws_security_group" "alb" {
       to_port     = 443
       protocol    = "tcp"
       cidr_blocks = var.webhook_cidrs
+    }
+  }
+
+  dynamic "ingress" {
+    for_each = var.certificate_arn != "" && length(var.external_worker_cidrs) > 0 ? [1] : []
+    content {
+      description = "Workers outside AWS (TLS; token-authenticated)"
+      from_port   = 443
+      to_port     = 443
+      protocol    = "tcp"
+      cidr_blocks = var.external_worker_cidrs
     }
   }
 
@@ -552,6 +570,32 @@ resource "aws_lb_listener_rule" "webhook_https" {
   condition {
     path_pattern {
       values = ["/webhook/github"]
+    }
+  }
+}
+
+# Workers outside AWS: the worker API on the public HTTPS listener, for external_worker_cidrs only (the
+# security group). Every call still needs the worker token. Never on plain HTTP.
+resource "aws_lb_listener_rule" "external_workers" {
+  count        = var.ha_enabled && length(var.external_worker_cidrs) > 0 ? 1 : 0
+  listener_arn = aws_lb_listener.scheduler_https[0].arn
+  priority     = 20
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.scheduler[0].arn
+  }
+
+  condition {
+    path_pattern {
+      values = ["/v1/workers/*", "/v1/jobs/*"]
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.certificate_arn != ""
+      error_message = "external_worker_cidrs needs HTTPS: set scheduler_domain_name and route53_zone_id (or certificate_arn)."
     }
   }
 }

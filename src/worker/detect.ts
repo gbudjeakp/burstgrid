@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import { execSync } from 'node:child_process';
 
@@ -12,6 +13,26 @@ export function detectCapabilities(
   try { exec('docker info --format "{{.ID}}"', { stdio: 'pipe', timeout: 3_000 }); caps.push('docker'); } catch { /* not available */ }
   try { exec('nvidia-smi --query-gpu=name --format=csv,noheader', { stdio: 'pipe', timeout: 3_000 }); caps.push('gpu', 'cuda'); } catch { /* not available */ }
   return caps;
+}
+
+/**
+ * Why Firecracker can't run on this host, or undefined if it can. A machine without hardware
+ * virtualization (an ordinary cloud VM without nested virtualization) may still have a /dev/kvm
+ * node, but opening it fails, so open it rather than just checking it exists.
+ */
+export function kvmProblem(device = '/dev/kvm', open: (p: string) => number = p => fs.openSync(p, 'r+')): string | undefined {
+  let fd: number;
+  try {
+    fd = open(device);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'EACCES') return `no permission to open ${device}: run the worker as root or add its user to the kvm group`;
+    return `${device} is not usable (${code ?? String(err)}). Firecracker needs hardware virtualization: `
+      + 'a bare-metal host (EC2 *.metal, Hetzner, on-premises) or a cloud VM with nested virtualization turned on '
+      + '(GCP --enable-nested-virtualization, Azure Dv3/Ev3 and newer, DigitalOcean)';
+  }
+  try { fs.closeSync(fd); } catch { /* ignore */ }
+  return undefined;
 }
 
 /** Reads EC2 instance metadata via IMDSv2 (session token); launch templates enforce http_tokens=required. */

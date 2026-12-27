@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { WorkerAgent } from '../src/worker/agent.js';
-import { detectCapabilities, detectWorkerId } from '../src/worker/detect.js';
+import { detectCapabilities, detectWorkerId, kvmProblem } from '../src/worker/detect.js';
 import { loadConfig } from '../src/config/index.js';
 import { startWorkerHealthServer } from '../src/worker/health.js';
 import { initTelemetry, logEvent } from '../src/telemetry/index.js';
@@ -77,6 +77,14 @@ if (!BURSTGRID_WORKER_TOKEN && !insecureDevMode()) {
 }
 if (BURSTGRID_WORKER_TOKEN && BURSTGRID_SCHEDULER_URL.startsWith('http://') && !/^http:\/\/(localhost|127\.|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|internal-[^/]*\.elb\.amazonaws\.com|[^/]*\.(internal|local)(:|\/|$))/.test(BURSTGRID_SCHEDULER_URL)) {
   logEvent('worker-agent', 'warn', 'BURSTGRID_SCHEDULER_URL is plain http:// to a public address: the worker token travels unencrypted. Put the scheduler behind HTTPS (scheduler_certificate_arn).');
+}
+
+if (BURSTGRID_MODE === 'firecracker') {
+  const problem = kvmProblem();
+  if (problem) {
+    console.error(`[worker] cannot start microVMs: ${problem}`);
+    process.exit(1);
+  }
 }
 
 const agent = new WorkerAgent({

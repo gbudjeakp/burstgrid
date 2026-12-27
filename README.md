@@ -192,6 +192,20 @@ Then register a GitHub App (or PAT) webhook at `https://your-scheduler/webhook/g
 
 See the docs for [Terraform variables](https://gbudjeakp.github.io/burstgrid/#configuration), [scheduler HA](https://gbudjeakp.github.io/burstgrid/#config-scheduler-ha), [spot interruption handling](https://gbudjeakp.github.io/burstgrid/#config-spot), and [metrics/alerts](https://gbudjeakp.github.io/burstgrid/#config-scheduler-down) — or [`deploy/terraform/`](deploy/terraform/) and [`deploy/grafana/alerts.yaml`](deploy/grafana/alerts.yaml) directly.
 
+## Workers outside AWS
+
+Any Linux host with KVM can run jobs: a bare-metal server (Hetzner, OVH, on-premises) or a cloud VM with nested virtualization turned on (GCP `--enable-nested-virtualization`, Azure, DigitalOcean). These often cost far less than EC2 `.metal`. The worker connects out to the scheduler; nothing needs to reach it.
+
+1. Let the host reach the worker API: add its address to `external_worker_cidrs` in `terraform.tfvars` and re-run `burstgrid deploy`. This needs HTTPS (`--domain`), and every call still needs the worker token.
+2. On the host:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gbudjeakp/burstgrid/main/scripts/install-worker.sh \
+  | sudo bash -s -- --scheduler https://hooks.example.com --token "$(aws ssm get-parameter --name /burstgrid/worker-token --with-decryption --query Parameter.Value --output text)"
+```
+
+It checks KVM works, installs Firecracker, the kernel, the published VM image and the worker agent, and starts it as a systemd service. These hosts aren't autoscaled: they run jobs alongside your EC2 fleets. A worker on a host without working KVM now stops at start-up and says why, instead of failing on its first job.
+
 ## Build & test
 
 ```bash

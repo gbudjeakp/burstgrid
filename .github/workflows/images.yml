@@ -61,15 +61,15 @@ jobs:
       - name: Build image
         run: ./scripts/build-rootfs.sh ${{ matrix.dockerfile }} "$RUNNER_TEMP/rootfs-${{ matrix.variant }}-${{ matrix.label }}.img" ${{ matrix.size }} ${{ matrix.arch }} --compress
 
-      # GitHub's hosted arm64 runners have no /dev/kvm, so those images are built and checked
-      # (check.sh) but not booted here.
+      # GitHub's hosted arm64 runners have no /dev/kvm: there boot-test.sh boots the image in
+      # QEMU (software-emulated CPU) instead of Firecracker.
       - name: Boot test
         run: |
-          if [ ! -e /dev/kvm ]; then
-            echo "::warning title=Boot test skipped::this runner has no /dev/kvm; the ${{ matrix.label }} image was built and its tools checked, but not booted"
-            exit 0
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm qemu-system-x86 >/dev/null
           fi
-          sudo chmod 666 /dev/kvm
           ./scripts/boot-test.sh "$RUNNER_TEMP/rootfs-${{ matrix.variant }}-${{ matrix.label }}.img" ${{ matrix.fc_arch }}
 
       - uses: actions/upload-artifact@v4

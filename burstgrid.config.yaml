@@ -58,10 +58,10 @@ autoscaler:
     #                 --output table
     #   Use private subnets with a NAT gateway (workers only need outbound internet).
 
-    # Run `npx burstgrid init` to auto-populate launchTemplateId and subnetIds from your AWS account.
+    # Run `pnpm burstgrid init` to auto-populate launchTemplateId and subnetIds from your AWS account.
 
     # c6g.metal — 64 vCPU / 128 GiB bare metal; Firecracker requires direct EL2/HYP access
-    # Run `npx burstgrid init` after `terraform apply` to refresh launchTemplateId values.
+    # Run `pnpm burstgrid init` after `terraform apply` to refresh launchTemplateId values.
     #
     # Optional per-fleet fields (see TierFleet in src/fleet/autoscaler.ts):
     #   arch: arm64 | x86_64        jobs labelled with the other arch never trigger this fleet
@@ -93,9 +93,9 @@ autoscaler:
     # medium — 2 vCPU / 2 GiB per VM → 32 concurrent VMs per metal instance
     - name: medium
       sizeTag: "burstgrid:size=medium"
-      launchTemplateId: lt-REPLACE_ME    # run `npx burstgrid init` to auto-fill
+      launchTemplateId: lt-REPLACE_ME    # run `pnpm burstgrid init` to auto-fill
       subnetIds:
-        - subnet-REPLACE_ME              # AZ a private (run `npx burstgrid init`)
+        - subnet-REPLACE_ME              # AZ a private (run `pnpm burstgrid init`)
         - subnet-REPLACE_ME              # AZ b private
         - subnet-REPLACE_ME              # AZ c private
       maxWorkers: 2

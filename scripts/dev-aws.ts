@@ -255,7 +255,7 @@ async function main() {
     BURSTGRID_MODE: process.env.BURSTGRID_MODE ?? 'simulate',
     BURSTGRID_GUEST_ROLE_ARN: guestRoleArn, // only used in firecracker mode
     // BURSTGRID_FLEETS wins over burstgrid.config.yaml's autoscaler.fleets (which ships with
-    // placeholder lt-REPLACE_ME IDs for `npx burstgrid init`) — without this override the
+    // placeholder lt-REPLACE_ME IDs for `pnpm burstgrid init`) — without this override the
     // autoscaler tries to launch against a launch template that doesn't exist in Floci.
     BURSTGRID_FLEETS: JSON.stringify([{
       name: 'default',

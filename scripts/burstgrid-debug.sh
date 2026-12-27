@@ -60,7 +60,7 @@ chmod 600 "$RUN_DIR/job.env"
 pwd > "$RUN_DIR/job.cwd"
 
 if [ -n "$instance" ]; then
-  connect="npx burstgrid ssh $instance $guest_ip --region $region"
+  connect="pnpm burstgrid ssh $instance $guest_ip --region $region   (in your BurstGrid clone)"
 else
   connect="ssh root@$guest_ip   (from the worker host)"
 fi

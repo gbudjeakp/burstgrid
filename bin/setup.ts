@@ -7,14 +7,14 @@
  * default. Writes terraform.tfvars ready for `burstgrid deploy`.
  *
  * Usage:
- *   npx burstgrid setup                     # bucket name derived from account ID
- *   npx burstgrid setup --bucket my-bucket
- *   npx burstgrid setup --region us-west-2
- *   npx burstgrid setup --ami ami-0abc123456789   # skip detection, use this AMI
- *   npx burstgrid setup --secret-source terraform # legacy: write secrets to tfvars
- *   npx burstgrid setup --force             # overwrite existing terraform.tfvars
- *   npx burstgrid setup --domain burstgrid.example.com --zone-id Z0123456789  # HTTPS webhook (ALB + ACM)
- *   npx burstgrid setup --allow-http         # trial only: plain-HTTP webhook, no domain needed
+ *   pnpm burstgrid setup                     # bucket name derived from account ID
+ *   pnpm burstgrid setup --bucket my-bucket
+ *   pnpm burstgrid setup --region us-west-2
+ *   pnpm burstgrid setup --ami ami-0abc123456789   # skip detection, use this AMI
+ *   pnpm burstgrid setup --secret-source terraform # legacy: write secrets to tfvars
+ *   pnpm burstgrid setup --force             # overwrite existing terraform.tfvars
+ *   pnpm burstgrid setup --domain burstgrid.example.com --zone-id Z0123456789  # HTTPS webhook (ALB + ACM)
+ *   pnpm burstgrid setup --allow-http         # trial only: plain-HTTP webhook, no domain needed
  */
 
 import { spawnSync } from 'node:child_process';
@@ -306,7 +306,7 @@ fs.writeFileSync(out, [
 ].join('\n'), 'utf-8');
 
 console.log(`\n  Wrote ${path.relative(root, out)}\n`);
-console.log('Next: run `npx burstgrid up`. It picks up from here: copies the published VM images to');
+console.log('Next: run `pnpm burstgrid up`. It picks up from here: copies the published VM images to');
 console.log(`S3 (s3://${bucket}), creates the GitHub App in one browser click, checks your vCPU quota,`);
 console.log('deploys, and points the App\'s webhook at the scheduler.');
 console.log('');

@@ -2,7 +2,7 @@
 /**
  * burstgrid up — one command from an AWS account to a running deployment.
  *
- *   npx burstgrid up [--region us-west-2] [--bucket my-bucket] (--domain hooks.example.com --zone-id Z123 | --allow-http) [--image full|minimal] [--build-images] [--bake-ami] [--arch arm64|x86_64|both]
+ *   pnpm burstgrid up [--region us-west-2] [--bucket my-bucket] (--domain hooks.example.com --zone-id Z123 | --allow-http) [--image full|minimal] [--build-images] [--bake-ami] [--arch arm64|x86_64|both]
  *
  * Runs, in order: setup (skipped if deploy/terraform/terraform.tfvars exists) -> rootfs/kernel check
  * (downloaded from the published VM images, or built with --build-images) -> bake-ami (with --bake-ami) -> deploy -> init -> doctor.
@@ -178,4 +178,4 @@ if (usesApp()) {
   console.log(`    URL:    ${webhookUrl || 'terraform -chdir=deploy/terraform output -raw github_webhook_url'}`);
   console.log(`    Secret: aws ssm get-parameter --name /burstgrid/webhook-secret --with-decryption --region ${region} --query Parameter.Value --output text`);
 }
-console.log('  Then point a workflow at BurstGrid:  npx burstgrid migrate --write\n');
+console.log('  Then point a workflow at BurstGrid:  pnpm burstgrid migrate --write\n');

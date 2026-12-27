@@ -6,9 +6,9 @@
  * your most AZ-diverse VPC, then writes a ready-to-use config file.
  *
  * Usage:
- *   npx burstgrid init                  # writes ./burstgrid.config.yaml
- *   npx burstgrid init --out /path/to/burstgrid.config.yaml
- *   npx burstgrid init --region us-west-2
+ *   pnpm burstgrid init                  # writes ./burstgrid.config.yaml
+ *   pnpm burstgrid init --out /path/to/burstgrid.config.yaml
+ *   pnpm burstgrid init --region us-west-2
  */
 import path from 'node:path';
 import fs from 'node:fs';

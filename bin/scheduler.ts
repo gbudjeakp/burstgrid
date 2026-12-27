@@ -57,7 +57,7 @@ if (secretIssues.length > 0) {
     logEvent('scheduler', 'warn', `INSECURE DEV MODE: ${secretIssues.join(' ')} Webhooks are unsigned and workers unauthenticated.`);
   } else {
     console.error(`[scheduler] refusing to start:\n${secretIssues.map(p => `  - ${p}`).join('\n')}\n` +
-      'Run `npx burstgrid setup` (generates both secrets), or export them. For local development only: BURSTGRID_INSECURE_DEV=true.');
+      'Run `pnpm burstgrid setup` (generates both secrets), or export them. For local development only: BURSTGRID_INSECURE_DEV=true.');
     process.exit(1);
   }
 }

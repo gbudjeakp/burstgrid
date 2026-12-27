@@ -128,8 +128,15 @@ if (missing.length > 0) {
       } else {
         // Straight from the release into S3: nothing is written to this machine's disk.
         const url = `${IMAGES_URL}/rootfs-${variant}-${a.label}.img.gz`;
-        step(`copy the published ${variant} ${a.label} VM image to S3`, 'bash',
-          ['-o', 'pipefail', '-c', 'curl -fSL --retry 3 "$1" | aws s3 cp - "$2" --region "$3"', 'copy', url, s3Key, region]);
+        if (spawnSync('curl', ['-fsIL', '--retry', '2', '-o', '/dev/null', url]).status !== 0) {
+          fail(`no published ${variant} ${a.label} VM image at ${url}.`,
+            'Build it here instead: re-run with --build-images (needs Docker).',
+            'Or point BURSTGRID_IMAGES_URL at a release that has it.');
+        }
+        // Under a temporary key first: a copy cut short must not look like an image on the next run.
+        step(`copy the published ${variant} ${a.label} VM image to S3`, 'bash', ['-o', 'pipefail', '-c',
+          'curl -fSL --retry 3 "$1" | aws s3 cp - "$2.partial" --region "$3" && aws s3 mv "$2.partial" "$2" --region "$3" '
+          + '|| { aws s3 rm "$2.partial" --region "$3" >/dev/null 2>&1; exit 1; }', 'copy', url, s3Key, region]);
       }
     }
     if (missing.includes(`vmlinux-${a.fc}`)) {

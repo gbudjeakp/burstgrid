@@ -172,6 +172,12 @@ for (const fcArch of fcArches) {
 if (runTf) {
   console.log(`[deploy] Running terraform apply in ${tfDir}…`);
   if (!dryRun) {
+    // A fresh clone has no providers yet; init is quick and changes nothing once they are installed.
+    const init = spawnSync('terraform', ['init', '-input=false'], { cwd: tfDir, stdio: 'inherit' });
+    if (init.status !== 0) {
+      console.error('[deploy] terraform init failed. Review the output above.');
+      process.exit(1);
+    }
     const result = spawnSync('terraform', ['apply', '-auto-approve'], {
       cwd: tfDir,
       stdio: 'inherit',

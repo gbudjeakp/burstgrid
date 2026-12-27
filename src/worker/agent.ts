@@ -41,7 +41,7 @@ export interface AgentConfig {
   /** Shared secret for authenticating to the scheduler. Set BURSTGRID_WORKER_TOKEN on both sides. */
   workerToken?: string;
   /** S3-backed Actions cache. When set, a CacheServer starts and ACTIONS_CACHE_URL is injected into VMs. */
-  s3Cache?: { bucketName: string; region?: string; keyPrefix?: string };
+  s3Cache?: { bucketName: string; region?: string; keyPrefix?: string; localDir?: string; localMaxGiB?: number };
   /** Opt-in AWS credentials broker for guests (firecracker mode). See CredentialsServer. */
   guestAws?: { roleArn: string; region?: string; durationSeconds?: number };
   cacheResultsUrl?: string;
@@ -79,8 +79,12 @@ export class WorkerAgent {
 
   async run(signal: AbortSignal): Promise<void> {
     if (this.cfg.s3Cache) {
+      const { localDir, localMaxGiB, ...s3 } = this.cfg.s3Cache;
+      const localOn = localMaxGiB !== 0 && (localDir !== undefined || (this.cfg.mode ?? 'firecracker') === 'firecracker');
       this.cacheServer = new CacheServer({
-        ...this.cfg.s3Cache,
+        ...s3,
+        localDir: localOn ? localDir ?? '/var/lib/burstgrid/actions-cache' : undefined,
+        localMaxBytes: (localMaxGiB ?? 50) * 1_073_741_824,
         workerToken: this.cfg.workerToken ?? '',
         host: (this.cfg.mode ?? 'firecracker') === 'firecracker' ? '0.0.0.0' : undefined,
       });

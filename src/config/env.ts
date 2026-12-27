@@ -61,6 +61,8 @@ export const ENV_CATALOG: EnvVar[] = [
   { name: 'BURSTGRID_GUEST_ROLE_ARN', scope: 'worker', description: 'IAM role the worker assumes to give job code in VMs AWS credentials (ECS credentials protocol). Unset = guests get no AWS credentials.' },
   { name: 'BURSTGRID_SECRET_DELIVERY', scope: 'worker', default: 'mmds', description: 'mmds | cmdline. Keep mmds so tokens stay out of /proc/cmdline.' },
   { name: 'BURSTGRID_S3_CACHE_BUCKET', scope: 'worker', description: 'S3 bucket backing the Actions cache.' },
+  { name: 'BURSTGRID_CACHE_LOCAL_DIR', scope: 'worker', default: '/var/lib/burstgrid/actions-cache', description: 'Where the worker keeps its local copy of recent Actions cache entries.' },
+  { name: 'BURSTGRID_CACHE_LOCAL_MAX_GB', scope: 'worker', default: '50', description: 'Size limit of the local cache copy in GiB; least recently used entries go first. 0 = S3 only.' },
   { name: 'BURSTGRID_SNAPSHOT_POOL_SIZE', scope: 'worker', description: 'Pre-warmed Firecracker snapshots for fast VM start.' },
   { name: 'BURSTGRID_RUNNER_IDLE_TIMEOUT_SEC', scope: 'worker', default: '600', description: 'Stop a VM whose runner gets no job for this long, e.g. after a cancelled job. 0 = never.' },
   { name: 'BURSTGRID_HEALTH_HOST', scope: 'worker', default: '127.0.0.1', description: 'Worker health server bind address.' },

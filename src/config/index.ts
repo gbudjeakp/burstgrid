@@ -100,6 +100,8 @@ const ConfigSchema = z.object({
       bucketName: z.string(),
       region: z.string().optional(),
       keyPrefix: z.string().optional(),
+      localDir: z.string().optional(),
+      localMaxGiB: z.number().nonnegative().optional(),
     }).strict().optional(),
     guestAws: z.object({
       roleArn: z.string().startsWith('arn:'),
@@ -206,7 +208,11 @@ export interface BurstGridConfig {
     /** Ms after running before a job that never completes is marked failed. Default: 3_600_000 (1h). */
     jobTimeoutMs?: number;
     /** S3-backed GitHub Actions cache — exposes ACTIONS_CACHE_URL to VMs. */
-    s3Cache?: { bucketName: string; region?: string; keyPrefix?: string };
+    /**
+     * S3-backed Actions cache. Recent entries are also kept on the worker's disk (localDir, default
+     * /var/lib/burstgrid/actions-cache, up to localMaxGiB, default 50; 0 turns the local copy off).
+     */
+    s3Cache?: { bucketName: string; region?: string; keyPrefix?: string; localDir?: string; localMaxGiB?: number };
     /** Pre-warmed Firecracker snapshot pool for ~5ms VM restore instead of ~150ms cold boot. */
     snapshotPool?: { size?: number; snapshotDir?: string };
     /**
@@ -374,7 +380,14 @@ export function mergeEnvOverrides(cfg: BurstGridConfig): BurstGridConfig {
   if (e.BURSTGRID_S3_CACHE_BUCKET) {
     cfg.worker = {
       ...cfg.worker,
-      s3Cache: { bucketName: e.BURSTGRID_S3_CACHE_BUCKET, region: e.BURSTGRID_S3_CACHE_REGION },
+      s3Cache: {
+        ...cfg.worker?.s3Cache,
+        bucketName: e.BURSTGRID_S3_CACHE_BUCKET,
+        region: e.BURSTGRID_S3_CACHE_REGION ?? cfg.worker?.s3Cache?.region,
+        ...(e.BURSTGRID_CACHE_LOCAL_DIR ? { localDir: e.BURSTGRID_CACHE_LOCAL_DIR } : {}),
+        ...(e.BURSTGRID_CACHE_LOCAL_MAX_GB !== undefined && Number.isFinite(Number(e.BURSTGRID_CACHE_LOCAL_MAX_GB))
+          ? { localMaxGiB: Number(e.BURSTGRID_CACHE_LOCAL_MAX_GB) } : {}),
+      },
     };
   }
   if (e.BURSTGRID_SNAPSHOT_POOL_SIZE) {

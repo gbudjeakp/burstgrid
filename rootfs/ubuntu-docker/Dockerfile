@@ -6,6 +6,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget gnupg \
     git git-lfs \
     procps \
+    # iproute2, iptables: burstgrid-init configures eth0 and the guest's routes with them
+    iproute2 iptables \
     libicu-dev libssl-dev \
     # openssh-server: only started for burstgrid:debug jobs (see vm-init.sh)
     openssh-server \

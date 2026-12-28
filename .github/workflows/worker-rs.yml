@@ -7,6 +7,8 @@ on:
       - 'src/scheduler/**'
       - 'src/types/**'
       - 'scripts/vm-init.sh'
+      - 'scripts/build-rootfs.sh'
+      - 'rootfs/**'
       - '.github/workflows/worker-rs.yml'
   push:
     branches: [main]
@@ -36,7 +38,7 @@ jobs:
       - run: cargo test --locked
 
   # The Rust worker against the TypeScript scheduler, booting a real Firecracker VM from the
-  # published minimal image. GitHub's x86_64 runners have KVM. With a made-up runner token the
+  # minimal image built from this commit. GitHub's x86_64 runners have KVM. With a made-up runner token the
   # guest stops at runner registration, which is as far as an offline test can go.
   firecracker:
     runs-on: ubuntu-24.04
@@ -67,8 +69,7 @@ jobs:
           sudo install -m755 "$RUNNER_TEMP/release-$v-x86_64/firecracker-$v-x86_64" /usr/local/bin/firecracker
           mkdir -p "$RUNNER_TEMP/vm"
           curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/x86_64/vmlinux-6.1.102 -o "$RUNNER_TEMP/vm/vmlinux"
-          curl -fsSL --retry 3 https://github.com/${{ github.repository }}/releases/download/vm-images/rootfs-minimal-x86_64.img.gz \
-            | gunzip > "$RUNNER_TEMP/vm/rootfs.img"
+          ./scripts/build-rootfs.sh rootfs/ubuntu-docker/Dockerfile "$RUNNER_TEMP/vm/rootfs.img" 4G x86_64
       - name: Run a job
         run: |
           set -euo pipefail
@@ -95,6 +96,7 @@ jobs:
           for want in 'registered ci-rust' '\[vm bg-' '\[init\]'; do
             if grep -q "$want" "$log"; then echo "ok  $want"; else echo "MISSING $want"; ok=0; fi
           done
+          if grep -E 'burstgrid-init: [0-9]+: .*not found|Attempted to kill init' "$log"; then echo "MISSING a guest init that runs to the end"; ok=0; fi
           if ip link show tap0 >/dev/null 2>&1; then echo "MISSING tap0 cleanup"; ok=0; else echo "ok  tap0 removed"; fi
           if ls /tmp/burstgrid/bg-* >/dev/null 2>&1; then echo "MISSING VM directory cleanup"; ok=0; else echo "ok  VM directory removed"; fi
           if grep -qiE '"statusCode":(4|5)[0-9]{2}' "$RUNNER_TEMP/scheduler.log"; then echo "MISSING clean scheduler log"; ok=0; fi

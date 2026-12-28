@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.19.0](https://github.com/gbudjeakp/burstgrid/compare/v1.18.0...v1.19.0) (2026-12-28)
+
+
+### Features
+
+* Rust worker agent (opt-in) ([#72](https://github.com/gbudjeakp/burstgrid/issues/72)) ([281e036](https://github.com/gbudjeakp/burstgrid/commit/281e0364ab999a1493d8cd89a689f36aaca69b5c))
+
 ## [1.18.0](https://github.com/gbudjeakp/burstgrid/compare/v1.17.0...v1.18.0) (2026-12-27)
 
 

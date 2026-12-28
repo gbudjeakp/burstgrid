@@ -17,3 +17,4 @@ data.txt
 ARCHITECTURE.docx
 ARCHITECTURE.md
 deploy/terraform/.github-app.json
+worker-rs/target/

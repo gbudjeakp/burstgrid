@@ -193,6 +193,10 @@ Then register a GitHub App (or PAT) webhook at `https://your-scheduler/webhook/g
 
 See the docs for [Terraform variables](https://gbudjeakp.github.io/burstgrid/#configuration), [scheduler HA](https://gbudjeakp.github.io/burstgrid/#config-scheduler-ha), [spot interruption handling](https://gbudjeakp.github.io/burstgrid/#config-spot), and [metrics/alerts](https://gbudjeakp.github.io/burstgrid/#config-scheduler-down) — or [`deploy/terraform/`](deploy/terraform/) and [`deploy/grafana/alerts.yaml`](deploy/grafana/alerts.yaml) directly.
 
+## Rust worker agent (preview)
+
+`worker-rs/` is the worker agent rewritten in Rust: one 13 MB static binary, so worker hosts need no Node.js; idle, it holds about 5 MB of memory against about 110 MB for the Node agent. It does everything the TypeScript agent does except OpenTelemetry export. Try it with `worker_agent = "rust"` in `terraform.tfvars` (then `pnpm burstgrid deploy`), or `--agent rust` with `install-worker.sh`. The TypeScript agent stays the default until the Rust one has run real jobs. See [worker-rs/README.md](worker-rs/README.md).
+
 ## Workers outside AWS
 
 Any Linux host with KVM can run jobs: a bare-metal server (Hetzner, OVH, on-premises) or a cloud VM with nested virtualization turned on (GCP `--enable-nested-virtualization`, Azure, DigitalOcean). These often cost far less than EC2 `.metal`. The worker connects out to the scheduler; nothing needs to reach it.

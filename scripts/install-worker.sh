@@ -14,9 +14,10 @@
 #   --slots <n>          Concurrent jobs (default: one per 4 CPU threads)
 #   --name <id>          Worker ID (default: hostname)
 #   --labels <a,b>       Extra labels this host offers (e.g. gpu, my-team)
+#   --agent node|rust    Worker agent: node (default) or rust (one binary, no Node.js install)
 set -euo pipefail
 
-SCHEDULER="" TOKEN="" IMAGE=full SLOTS="" NAME="$(hostname)" LABELS=""
+SCHEDULER="" TOKEN="" IMAGE=full SLOTS="" NAME="$(hostname)" LABELS="" AGENT=node
 IMAGES_URL="${BURSTGRID_IMAGES_URL:-https://github.com/gbudjeakp/burstgrid/releases/download/vm-images}"
 FC_VERSION="${FC_VERSION:-v1.9.1}"
 while [ $# -gt 0 ]; do
@@ -27,7 +28,8 @@ while [ $# -gt 0 ]; do
     --slots) SLOTS="$2"; shift ;;
     --name) NAME="$2"; shift ;;
     --labels) LABELS="$2"; shift ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --agent) AGENT="$2"; shift ;;
+    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -38,6 +40,7 @@ die() { echo "[install-worker] $*" >&2; exit 1; }
 [ -n "$SCHEDULER" ] && [ -n "$TOKEN" ] || die "--scheduler and --token are required (see --help)"
 case "$SCHEDULER" in https://*|http://localhost*|http://127.*|http://10.*|http://192.168.*) ;; *) die "--scheduler must be https:// (the worker token would cross the internet in the clear)";; esac
 [ "$IMAGE" = full ] || [ "$IMAGE" = minimal ] || die "--image must be full or minimal"
+[ "$AGENT" = node ] || [ "$AGENT" = rust ] || die "--agent must be node or rust"
 
 # KVM: open it, since a node can exist without hardware virtualization behind it.
 modprobe kvm_intel 2>/dev/null || modprobe kvm_amd 2>/dev/null || true
@@ -63,7 +66,7 @@ elif command -v dnf >/dev/null; then
   dnf install -y -q curl ca-certificates iptables iproute gzip
 fi
 
-if ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
+if [ "$AGENT" = node ] && { ! command -v node >/dev/null || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; }; then
   say "Node.js 24"
   v="$(curl -fsSL https://nodejs.org/dist/index.json | grep -o '"version":"v24[^"]*"' | head -1 | cut -d'"' -f4)"
   curl -fsSL "https://nodejs.org/dist/$v/node-$v-linux-$NODE_ARCH.tar.xz" | tar -xJ -C /usr/local --strip-components=1
@@ -83,8 +86,15 @@ say "$IMAGE VM image (about $([ "$IMAGE" = full ] && echo 1.2 || echo 0.4) GB)"
 curl -fSL --retry 3 "$IMAGES_URL/rootfs-$IMAGE-$LABEL.img.gz" | gunzip > /var/lib/burstgrid/rootfs.img.tmp
 mv /var/lib/burstgrid/rootfs.img.tmp /var/lib/burstgrid/rootfs.img
 
-say "worker agent"
-curl -fsSL --retry 3 "$IMAGES_URL/worker-agent.mjs" -o /opt/burstgrid/worker-agent.mjs
+say "worker agent ($AGENT)"
+if [ "$AGENT" = rust ]; then
+  curl -fsSL --retry 3 "$IMAGES_URL/burstgrid-worker-$ARCH" -o /opt/burstgrid/burstgrid-worker
+  chmod 755 /opt/burstgrid/burstgrid-worker
+  START=/opt/burstgrid/burstgrid-worker
+else
+  curl -fsSL --retry 3 "$IMAGES_URL/worker-agent.mjs" -o /opt/burstgrid/worker-agent.mjs
+  START="$(command -v node) /opt/burstgrid/worker-agent.mjs"
+fi
 
 say "networking"
 EXT_IF="$(ip route show default | awk '{print $5; exit}')"
@@ -123,7 +133,7 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=/etc/burstgrid-worker.env
 ExecStartPre=/usr/local/sbin/burstgrid-net
-ExecStart=$(command -v node) /opt/burstgrid/worker-agent.mjs
+ExecStart=$START
 Restart=on-failure
 RestartSec=5
 

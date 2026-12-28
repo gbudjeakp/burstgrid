@@ -19,6 +19,7 @@ on:
       - 'scripts/install-worker.sh'
       - 'src/**'
       - 'bin/worker-agent.ts'
+      - 'worker-rs/**'
       - '.github/workflows/images.yml'
 
 permissions:
@@ -97,8 +98,34 @@ jobs:
           path: dist/worker-agent.mjs
           retention-days: 3
 
+  # The Rust worker agent as one static binary per architecture (worker_agent = "rust").
+  rust-worker:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        working-directory: worker-rs
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools cmake >/dev/null
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+          cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
+          cp target/${{ matrix.arch }}-unknown-linux-musl/release/burstgrid-worker "$RUNNER_TEMP/burstgrid-worker-${{ matrix.arch }}"
+          "$RUNNER_TEMP/burstgrid-worker-${{ matrix.arch }}" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burstgrid-worker-${{ matrix.arch }}
+          path: ${{ runner.temp }}/burstgrid-worker-${{ matrix.arch }}
+          retention-days: 3
+
   publish:
-    needs: [build, bundle]
+    needs: [build, bundle, rust-worker]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -116,10 +143,10 @@ jobs:
         run: |
           set -euo pipefail
           cd images
-          sha256sum *.img.gz worker-agent.mjs > SHA256SUMS
+          sha256sum *.img.gz worker-agent.mjs burstgrid-worker-* > SHA256SUMS
           if ! gh release view vm-images >/dev/null 2>&1; then
             gh release create vm-images --title "VM images" --latest=false \
               --notes "Firecracker VM images for BurstGrid workers, rebuilt weekly. \`burstgrid up\` downloads these."
           fi
-          gh release upload vm-images *.img.gz worker-agent.mjs SHA256SUMS --clobber
+          gh release upload vm-images *.img.gz worker-agent.mjs burstgrid-worker-* SHA256SUMS --clobber
           gh release edit vm-images --notes "Firecracker VM images for BurstGrid workers, rebuilt weekly. \`burstgrid up\` downloads these. Last built $(date -u +%Y-%m-%d) from ${GITHUB_SHA::7}."

@@ -9,6 +9,11 @@ variable "extra_environment" {
   type    = map(string)
   default = {}
 }
+variable "worker_agent" {
+  description = "node: the TypeScript agent (needs Node.js on the host). rust: the burstgrid-worker binary."
+  type        = string
+  default     = "node"
+}
 variable "guest_aws_policy_arns" {
   description = "Managed policies for the role job code in microVMs assumes. Empty = no guest AWS credentials."
   type        = list(string)
@@ -246,6 +251,7 @@ resource "aws_launch_template" "fleet" {
     fleet_name                 = each.key
     extra_environment          = merge(var.extra_environment, local.guest_env)
     extra_user_data            = var.extra_user_data
+    worker_agent               = var.worker_agent
   }))
 
   metadata_options {

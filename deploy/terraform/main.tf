@@ -94,6 +94,7 @@ module "worker_fleet" {
   ami                   = var.worker_ami
   ami_x86               = var.worker_ami_x86
   extra_environment     = var.worker_extra_environment
+  worker_agent          = var.worker_agent
   guest_aws_policy_arns = var.guest_aws_policy_arns
   extra_user_data       = var.worker_extra_user_data
   # coalesce() errors if every argument is null/empty, which var.scheduler_url_override's

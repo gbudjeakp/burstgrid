@@ -13,6 +13,16 @@
 
 set -e
 
+# Stop the VM. Firecracker exits when the guest reboots (reboot=k); it has no power-off. A sysrq
+# reboot works in every image, including the minimal one, which has no systemd and so no halt or
+# reboot commands.
+halt_vm() {
+  sync
+  echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+  echo b > /proc/sysrq-trigger
+  sleep 10
+}
+
 # Full PATH immediately — Linux kernel gives PID 1 an empty environment.
 # Every subsequent command (ip, mount, dockerd, config.sh, run.sh) needs this.
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -112,12 +122,12 @@ fi
 
 if [ -z "$RUNNER_TOKEN" ]; then
   echo "[init] ERROR: no runner token in MMDS or /proc/cmdline" >&2
-  halt -f
+  halt_vm
 fi
 
 if [ -z "$RUNNER_REPO_URL" ]; then
   echo "[init] ERROR: no runner URL in MMDS or /proc/cmdline" >&2
-  halt -f
+  halt_vm
 fi
 
 : > /etc/resolv.conf
@@ -215,7 +225,7 @@ RUNNER_DIR="${RUNNER_DIR:-/opt/actions-runner}"
 
 if [ ! -f "$RUNNER_DIR/config.sh" ]; then
   echo "[init] ERROR: runner not found at $RUNNER_DIR" >&2
-  halt -f
+  halt_vm
 fi
 
 cd "$RUNNER_DIR"
@@ -272,7 +282,7 @@ fi
 if [ -n "${RUNNER_JIT_CONFIG:-}" ]; then
   wait_for_docker
   ./run.sh --jitconfig "$RUNNER_JIT_CONFIG" || true
-  halt -f
+  halt_vm
 fi
 
 # Register as an ephemeral runner — removed automatically after one job.
@@ -292,7 +302,7 @@ fi
 
 if [ ! -f ".runner" ]; then
   echo "[init] ERROR: runner configuration failed (no .runner file)" >&2
-  halt -f
+  halt_vm
 fi
 
 wait_for_docker
@@ -303,4 +313,4 @@ if [ -n "${DOCKER_PID:-}" ]; then
   kill "$DOCKER_PID" 2>/dev/null || true
 fi
 
-halt -f
+halt_vm

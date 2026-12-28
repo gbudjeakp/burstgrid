@@ -1,0 +1,112 @@
+name: Rust worker
+
+on:
+  pull_request:
+    paths:
+      - 'worker-rs/**'
+      - 'src/scheduler/**'
+      - 'src/types/**'
+      - 'scripts/vm-init.sh'
+      - 'scripts/build-rootfs.sh'
+      - 'rootfs/**'
+      - '.github/workflows/worker-rs.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'worker-rs/**'
+      - '.github/workflows/worker-rs.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker-rs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            worker-rs/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('worker-rs/Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # The Rust worker against the TypeScript scheduler, booting a real Firecracker VM from the
+  # minimal image built from this commit. GitHub's x86_64 runners have KVM. With a made-up runner token the
+  # guest stops at runner registration, which is as far as an offline test can go.
+  firecracker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            worker-rs/target
+          key: cargo-fc-${{ runner.os }}-${{ hashFiles('worker-rs/Cargo.lock') }}
+      - run: pnpm install --frozen-lockfile
+      - name: Build the worker
+        working-directory: worker-rs
+        run: cargo build --locked
+      - name: Firecracker, kernel and VM image
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm
+          v=v1.9.1
+          curl -fsSL "https://github.com/firecracker-microvm/firecracker/releases/download/$v/firecracker-$v-x86_64.tgz" | tar -xz -C "$RUNNER_TEMP"
+          sudo install -m755 "$RUNNER_TEMP/release-$v-x86_64/firecracker-$v-x86_64" /usr/local/bin/firecracker
+          mkdir -p "$RUNNER_TEMP/vm"
+          curl -fsSL https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.9/x86_64/vmlinux-6.1.102 -o "$RUNNER_TEMP/vm/vmlinux"
+          ./scripts/build-rootfs.sh rootfs/ubuntu-docker/Dockerfile "$RUNNER_TEMP/vm/rootfs.img" 4G x86_64
+      - name: Run a job
+        run: |
+          set -euo pipefail
+          export BURSTGRID_ENV_FILE=/dev/null BURSTGRID_CONFIG=/dev/null BURSTGRID_INSECURE_DEV=true BURSTGRID_WORKER_TOKEN=ci-token
+          NODE_ENV=development GITHUB_TOKEN=ci BURSTGRID_PORT=8080 BURSTGRID_AUTOSCALER=false \
+            node --import tsx/esm bin/scheduler.ts > "$RUNNER_TEMP/scheduler.log" 2>&1 &
+          for i in $(seq 30); do curl -sf localhost:8080/health/live >/dev/null && break; sleep 1; done
+          sudo -E env "PATH=$PATH" BURSTGRID_MODE=firecracker BURSTGRID_SCHEDULER_URL=http://localhost:8080 BURSTGRID_WORKER_ID=ci-rust \
+            BURSTGRID_SLOTS=1 BURSTGRID_VCPUS=2 BURSTGRID_MEMORY_MIB=4096 BURSTGRID_CAPABILITIES=linux,x86_64 \
+            BURSTGRID_KERNEL="$RUNNER_TEMP/vm/vmlinux" BURSTGRID_VM_IMAGE="$RUNNER_TEMP/vm/rootfs.img" BURSTGRID_RUNNER_IDLE_TIMEOUT_SEC=60 \
+            worker-rs/target/debug/burstgrid-worker > "$RUNNER_TEMP/worker.log" 2>&1 &
+          for i in $(seq 30); do grep -q "registered ci-rust" "$RUNNER_TEMP/worker.log" && break; sleep 1; done
+          node --import tsx/esm scripts/inject-job.ts --url http://localhost:8080 --labels self-hosted,linux,x86_64
+          # The job is over once the worker has torn the VM down and reported it.
+          for i in $(seq 180); do
+            grep -q '"status":"\(completed\|failed\)"\|job .* \(completed\|failed\)' "$RUNNER_TEMP/scheduler.log" && ! ip link show tap0 >/dev/null 2>&1 && break
+            sleep 1
+          done
+      - name: Check
+        run: |
+          set -u
+          log="$RUNNER_TEMP/worker.log"
+          ok=1
+          for want in 'registered ci-rust' '\[vm bg-' '\[init\]'; do
+            if grep -q "$want" "$log"; then echo "ok  $want"; else echo "MISSING $want"; ok=0; fi
+          done
+          if grep -E 'burstgrid-init: [0-9]+: .*not found|Attempted to kill init' "$log"; then echo "MISSING a guest init that runs to the end"; ok=0; fi
+          if ip link show tap0 >/dev/null 2>&1; then echo "MISSING tap0 cleanup"; ok=0; else echo "ok  tap0 removed"; fi
+          if ls /tmp/burstgrid/bg-* >/dev/null 2>&1; then echo "MISSING VM directory cleanup"; ok=0; else echo "ok  VM directory removed"; fi
+          if grep -qiE '"statusCode":(4|5)[0-9]{2}' "$RUNNER_TEMP/scheduler.log"; then echo "MISSING clean scheduler log"; ok=0; fi
+          if [ "$ok" = 0 ]; then
+            echo "--- worker"; tail -80 "$log"
+            echo "--- scheduler"; tail -40 "$RUNNER_TEMP/scheduler.log"
+            exit 1
+          fi
+      - name: Logs
+        if: always()
+        run: |
+          echo "--- worker"; tail -60 "$RUNNER_TEMP/worker.log" || true
+          echo "--- scheduler"; grep -iE 'status|usage|worker' "$RUNNER_TEMP/scheduler.log" | tail -30 || true

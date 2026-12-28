@@ -167,6 +167,31 @@ for (const fcArch of fcArches) {
   }
 }
 
+// ── Rust worker agent (worker_agent = "rust") ────────────────────────────────
+// Workers fetch s3://bucket/bin/burstgrid-worker-<arch>. A local build (worker-rs, musl target) wins;
+// otherwise the binary published with the VM images. Re-uploaded on every deploy so workers match.
+
+const tfvarsText = fs.existsSync(path.join(tfDir, 'terraform.tfvars')) ? fs.readFileSync(path.join(tfDir, 'terraform.tfvars'), 'utf-8') : '';
+if (/^\s*worker_agent\s*=\s*"rust"/m.test(tfvarsText)) {
+  const imagesUrl = process.env.BURSTGRID_IMAGES_URL ?? 'https://github.com/gbudjeakp/burstgrid/releases/download/vm-images';
+  for (const arch of fcArches) {
+    const local = path.join(root, 'worker-rs', 'target', `${arch}-unknown-linux-musl`, 'release', 'burstgrid-worker');
+    const s3Uri = `s3://${bucket}/${prefix}bin/burstgrid-worker-${arch}`;
+    let file = local;
+    if (!fs.existsSync(local)) {
+      file = path.join(os.tmpdir(), `burstgrid-worker-${arch}`);
+      console.log(`[deploy] downloading burstgrid-worker ${arch}...`);
+      if (!dryRun) execSync(`curl -fsSL --retry 3 "${imagesUrl}/burstgrid-worker-${arch}" -o "${file}"`, { stdio: 'inherit' });
+    }
+    console.log(`[deploy] upload ${file === local ? 'local build of ' : ''}burstgrid-worker-${arch} → ${s3Uri}`);
+    if (!dryRun) {
+      const r = spawnSync('aws', ['s3', 'cp', file, s3Uri, '--region', region], { stdio: 'inherit' });
+      if (r.status !== 0) { console.error(`[deploy] could not upload burstgrid-worker-${arch}`); process.exit(1); }
+      if (file !== local) fs.rmSync(file, { force: true });
+    }
+  }
+}
+
 // ── Terraform ─────────────────────────────────────────────────────────────────
 
 if (runTf) {

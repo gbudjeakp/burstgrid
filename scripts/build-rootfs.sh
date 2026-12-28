@@ -51,6 +51,13 @@ if [[ ! -f "$WORK_DIR/rootfs/sbin/burstgrid-init" ]]; then
   $SUDO install -Dm755 "$(dirname "$0")/vm-init.sh" "$WORK_DIR/rootfs/sbin/burstgrid-init"
 fi
 
+# burstgrid-init can't bring up the network without these, and a VM without them dies at boot.
+for cmd in ip iptables curl base64 mount; do
+  found=""
+  for dir in usr/sbin usr/bin sbin bin; do [[ -e "$WORK_DIR/rootfs/$dir/$cmd" ]] && found=1; done
+  [[ -n "$found" ]] || { echo "[build-rootfs] error: the image has no $cmd, which burstgrid-init needs" >&2; exit 1; }
+done
+
 # SSH debugging commands (burstgrid:debug jobs): always the current version.
 $SUDO install -Dm755 "$(dirname "$0")/burstgrid-debug.sh" "$WORK_DIR/rootfs/usr/local/bin/burstgrid-debug"
 $SUDO install -Dm755 "$(dirname "$0")/burstgrid-continue.sh" "$WORK_DIR/rootfs/usr/local/bin/burstgrid-continue"

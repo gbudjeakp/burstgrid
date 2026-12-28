@@ -125,11 +125,13 @@ $AWS ec2 create-tags --region "$REGION" \
   --resources "$INSTANCE_ID" \
   --tags "Key=burstgrid:role,Value=runner" &
 
-# ── Node.js 24 ────────────────────────────────────────────────────────────────
+# ── Node.js 24 (the TypeScript agent only) ───────────────────────────────────
+%{ if worker_agent == "node" ~}
 if [ ! -x /usr/bin/node ] || [ "$(/usr/bin/node -p 'process.versions.node.split(".")[0]')" -lt 24 ]; then
   curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
   apt-get install -y nodejs
 fi
+%{ endif ~}
 
 %{ if lookup(extra_environment, "BURSTGRID_MODE", "firecracker") == "process" ~}
 # ── GitHub Actions runner on the host (process mode only; VM images have their own) ─
@@ -166,7 +168,12 @@ done
 
 # ── BurstGrid worker-agent ────────────────────────────────────────────────────
 mkdir -p /opt/burstgrid
+%{ if worker_agent == "rust" ~}
+$AWS s3 cp "s3://$BUCKET/bin/burstgrid-worker-$ARCH" /opt/burstgrid/burstgrid-worker
+chmod 755 /opt/burstgrid/burstgrid-worker
+%{ else ~}
 $AWS s3 cp "s3://$BUCKET/worker-agent.mjs" /opt/burstgrid/worker-agent.mjs
+%{ endif ~}
 
 %{ if otel_collector_enabled ~}
 # Baked AMIs already contain the collector; stock AMIs install the matching arch.
@@ -235,7 +242,7 @@ Environment="${k}=${v}"
 %{ if otel_collector_enabled ~}
 Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 %{ endif ~}
-ExecStart=/usr/bin/node /opt/burstgrid/worker-agent.mjs
+ExecStart=%{ if worker_agent == "rust" }/opt/burstgrid/burstgrid-worker%{ else }/usr/bin/node /opt/burstgrid/worker-agent.mjs%{ endif }
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

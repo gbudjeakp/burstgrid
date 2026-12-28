@@ -68,6 +68,17 @@ variable "guest_aws_policy_arns" {
   default     = []
 }
 
+variable "worker_agent" {
+  description = "Which worker agent hosts run: node (the TypeScript agent, default) or rust (the single burstgrid-worker binary, no Node.js on the host; burstgrid deploy copies it to S3)."
+  type        = string
+  default     = "node"
+
+  validation {
+    condition     = contains(["node", "rust"], var.worker_agent)
+    error_message = "worker_agent must be node or rust."
+  }
+}
+
 variable "worker_extra_user_data" {
   description = "Shell snippet run as root on each worker after the base bootstrap and before the agent starts. Use it to wire org-specific tooling such as package/Nix cache config or CA certificates."
   type        = string

@@ -176,10 +176,10 @@ export class FirecrackerVM {
         '--uid', String(this.cfg.jailerUid ?? 123),
         '--gid', String(this.cfg.jailerGid ?? 100),
         '--chroot-base-dir', this.cfg.jailerChrootBaseDir ?? '/srv/jailer',
-        '--', '--api-sock', '/firecracker.sock',
+        '--', '--api-sock', '/firecracker.sock', '--level', 'Warning',
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
     } else {
-      this.proc = spawn('firecracker', ['--api-sock', this.sockPath], {
+      this.proc = spawn('firecracker', ['--api-sock', this.sockPath, '--level', 'Warning'], {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     }
@@ -219,7 +219,7 @@ export class FirecrackerVM {
     await fs.mkdir(vm.sockDir, { recursive: true });
     await fs.unlink(vm.sockPath).catch(() => undefined);
 
-    vm.proc = spawn('firecracker', ['--api-sock', vm.sockPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    vm.proc = spawn('firecracker', ['--api-sock', vm.sockPath, '--level', 'Warning'], { stdio: ['ignore', 'pipe', 'pipe'] });
     vm.attachConsoleCapture(vm.proc);
     vm.startResourceSampling();
     vm.exitPromise = new Promise((resolve, reject) => {

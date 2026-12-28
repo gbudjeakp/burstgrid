@@ -150,11 +150,13 @@ impl FirecrackerVm {
                 "--",
                 "--api-sock",
                 "/firecracker.sock",
+                "--level",
+                "Warning",
             ]);
             c
         } else {
             let mut c = Command::new("firecracker");
-            c.arg("--api-sock").arg(&self.sock_path);
+            c.arg("--api-sock").arg(&self.sock_path).args(["--level", "Warning"]);
             c
         };
         self.spawn(&mut cmd)?;
@@ -179,7 +181,7 @@ impl FirecrackerVm {
         tokio::fs::create_dir_all(&vm.sock_dir).await?;
         let _ = tokio::fs::remove_file(&vm.sock_path).await;
         let mut cmd = Command::new("firecracker");
-        cmd.arg("--api-sock").arg(&vm.sock_path);
+        cmd.arg("--api-sock").arg(&vm.sock_path).args(["--level", "Warning"]);
         vm.spawn(&mut cmd)?;
         vm.wait_for_socket(Duration::from_secs(5)).await?;
         vm.api_put(
